@@ -163,7 +163,7 @@ if (function_exists('cam_upgrade_laeuft') && cam_upgrade_laeuft()) {
  * GESCHRIEBEN WIRD AUF DEM ROHSTAND, NICHT AUF cam_config().
  * cam_config() ergaenzt alle Vorgaben; wer sie zurueckschreibt, hat beim
  * blossen Oeffnen der Seite keep_days 90 festgelegt, ohne dass jemand eine
- * Aufbewahrungsgrenze gewaehlt hat (CLAUDE.md 4: ein stiller Vorgabewert ist
+ * Aufbewahrungsgrenze gewaehlt hat (Hausregeln 4: ein stiller Vorgabewert ist
  * eine Annahme). Gemessen in WSL am 17.09.2026 (messe_oberflaeche.sh, Fall
  * Neuinstallation/mit_altem_archiv): nach dem ersten Oeffnen loeschte der
  * naechste Minutentakt zwei Aufnahmen aus dem Archiv einer frueheren
@@ -813,7 +813,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['cam_zurueck'])) {
             return array($p['config'], $p['backup']);
         };
         $ac_sb['nachziehen'] = function ($neu, $jetzt) use (&$ac_note_rot) {
-            /* Erfolg erst nach dem ZURUECKLESEN (C1, CLAUDE.md 2: Wirkung statt
+            /* Erfolg erst nach dem ZURUECKLESEN (C1, Hausregeln 2: Wirkung statt
              * Rueckgabewert). Bis 1.9.22 stand hier "uebernommen", sobald
              * cam_config_save() true lieferte - mit leerem Token heilte
              * cam_config() im selben Aufruf aus der Zweitschrift, und alle
@@ -1495,13 +1495,13 @@ if (empty($ac_cfg['mqtt_enabled'])) { ?>
 $ac_gwf = (int) $ac_mz['fassung'];
 list($ac_abo_pfad, $ac_abo_da) = cam_mqtt_abo_datei(false);
 if ($ac_gwf >= 2) { ?>
-<div class="sm-alert sm-ok"><?php echo cam_t('MQTT.ABO_V2'); ?>
+<div class="sm-alert sm-ok"><?php echo cam_t('MQTT.ABO_V2'); ?>&#32;
 <span class="sm-mono"><?= sprintf(cam_t('MQTT.ABO_GEMESSEN'), $ac_gwf) ?></span></div>
 <?php } elseif ($ac_abo_da) { ?>
-<div class="sm-alert sm-ok"><?php echo cam_t('MQTT.ABO_V1_DATEI'); ?><?php if ($ac_gwf === 1) { ?>
+<div class="sm-alert sm-ok"><?php echo cam_t('MQTT.ABO_V1_DATEI'); ?><?php if ($ac_gwf === 1) { ?>&#32;
 <span class="sm-mono"><?= sprintf(cam_t('MQTT.ABO_GEMESSEN'), $ac_gwf) ?></span><?php } ?></div>
 <?php } elseif ($ac_gwf === 1) { ?>
-<div class="sm-alert sm-err"><?php echo cam_t('MQTT.ABO_WARNUNG'); ?>
+<div class="sm-alert sm-err"><?php echo cam_t('MQTT.ABO_WARNUNG'); ?>&#32;
 <span class="sm-mono"><?= sprintf(cam_t('MQTT.ABO_GEMESSEN'), $ac_gwf) ?></span></div>
 <?php } else { ?>
 <div class="sm-alert sm-err"><?php echo cam_t('MQTT.ABO_UNBEKANNT'); ?></div>
@@ -1581,7 +1581,7 @@ $ac_w['zaehler'] = cam_herzzaehler(); ?>
 <span><i class="sm-punkt sm-b-technik"></i> <?php echo cam_t('LEGENDE.TECHNIK'); ?></span>
 <span><i class="sm-punkt sm-b-aktion"></i> <?php echo cam_t('LEGENDE.AKTION'); ?></span>
 </div>
-<p><?php echo cam_t('TEXT.ZIEL_BEIM_KLINGELN_LOXONE_INTERCOM'); ?> <i><?php echo cam_t('TEXT.ODER'); ?></i> <?php echo cam_t('TEXT.TASTER_AN_DER_HAUSTR_MACHT_DIE_KAM'); ?>
+<p><?php echo cam_t('TEXT.ZIEL_BEIM_KLINGELN_LOXONE_INTERCOM'); ?> <i><?php echo cam_t('TEXT.ODER'); ?></i> <?php echo cam_t('TEXT.TASTER_AN_DER_HAUSTR_MACHT_DIE_KAM'); ?>&#32;
 <b><?php echo cam_t('TEXT.OHNE_KAMERA_PASSWORT_IN_DER_PROJEK'); ?></b>.</p>
 
 <?php
@@ -1837,11 +1837,11 @@ $ac_letztes_adr = 'http://' . ac_e($ac_host) . '/plugins/' . ac_e($ac_plugin)
         : '/' . cam_t('TEXT.CAM_PHP_LETZTES_1'));
 ?>
 <?php if (!empty($ac_cfg['bild_fest'])) { ?>
-<?php echo cam_t('TEXT.DAS_JEWEILS_LETZTE_BILD_LIEGT_UNTE'); ?>
+<?php echo cam_t('TEXT.DAS_JEWEILS_LETZTE_BILD_LIEGT_UNTE'); ?>&#32;
 <span class="sm-mono">http://<?= ac_e($ac_host) ?>/plugins/<?= ac_e($ac_plugin) ?><?php echo cam_t('TEXT.LETZTESBILD_JPG'); ?></span>
 <?php echo cam_t('TEXT.ALTERNATIV'); ?> <span class="sm-mono"><?= $ac_letztes_adr ?></span><?php echo cam_t('TEXT.DIESE_ADRESSE_ENTHLT_KEINE_ZUGANGS'); ?>
 <?php } else { ?>
-<?php echo cam_t('TEXT.BILD_NUR_MIT_TOKEN'); ?>
+<?php echo cam_t('TEXT.BILD_NUR_MIT_TOKEN'); ?>&#32;
 <span class="sm-mono"><?= $ac_letztes_adr ?></span>
 <?php } ?>
 <?php
@@ -1932,7 +1932,7 @@ foreach (cam_felder() as $ac_fn => $ac_fd) {
     <td><?php echo cam_t($ac_fd[3]); ?><?= $ac_mehr ? ' <i>[' . ac_e(cam_kname($ac_fk)) . ']</i>' : '' ?></td></tr>
 <?php } ?>
 </table>
-<div class="sm-small"><?php echo cam_t('TEXT.ALLE_WERTE_GIBT_ES_AUCH_BER_DAS_LO'); ?>
+<div class="sm-small"><?php echo cam_t('TEXT.ALLE_WERTE_GIBT_ES_AUCH_BER_DAS_LO'); ?>&#32;
 <span class="sm-mono">http://<?= ac_e($ac_host) ?>/plugins/<?= ac_e($ac_plugin) ?><?php echo cam_t('TEXT.CAM_PHP_JSON_1'); ?></span></div>
 </div>
 

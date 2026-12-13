@@ -432,7 +432,7 @@ function cam_hat_token($cfg)
  *
  * Die Oberflaeche schreibt beim blossen Oeffnen nur noch auf dieser
  * Grundlage: wer die Seite nur ansieht, waehlt keine Aufbewahrungsgrenze
- * (CLAUDE.md 4, "ein stiller Vorgabewert ist eine Annahme").
+ * (Hausregeln 4, "ein stiller Vorgabewert ist eine Annahme").
  */
 function cam_config_roh()
 {
