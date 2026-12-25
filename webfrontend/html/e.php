@@ -36,6 +36,8 @@
  * ihm geantwortet wurde. Das Token steht nie darin.
  */
 
+require_once __DIR__ . '/eingaben.php';
+eingaben_pruefen();
 require_once __DIR__ . '/cam_lib.php';
 
 /* Unangemeldeter Baum: lesen ja, anlegen nein. */

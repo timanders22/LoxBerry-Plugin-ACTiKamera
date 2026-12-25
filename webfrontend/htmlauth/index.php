@@ -1,7 +1,7 @@
 <?php
 /**
  * ACTi Kamera - Admin-Oberflaeche
- * Reiter: Einstellungen | MQTT | Einbindung in Loxone | Aufnahmen | Test | Protokoll
+ * Reiter: Einstellungen | Schaubild | MQTT | Einbindung in Loxone | Aufnahmen | Test | Protokoll
  * Seit 1.9.32 (Gruppe 25): Werte ueber das MQTT-Gateway (Namenstabelle), Befehle ueber die Befehlsbruecke,
  * HTTP-Lesezweig nur noch unter "Bestehende Anlagen", Test-Push als Formular, Ansichten ohne Token.
  *
@@ -10,6 +10,9 @@
  * ALLE Variablen ein ac_-Praefix.
  */
 
+require_once __DIR__ . '/eingaben.php';
+eingaben_pruefen(array('tts_ziel_art' => 1, 'tts_ziel_ein' => 1, 'tts_ziel_laut' => 1, 'tts_ziel_loeschen' => 1,
+    'tts_ziel_sprache' => 1, 'tts_ziel_wo' => 1));
 error_reporting(E_ALL & ~E_DEPRECATED & ~E_NOTICE);
 /* display_errors wird NICHT erzwungen. Bis 1.9.16 stand hier
    ini_set('display_errors', '1'); damit landete bei jedem Fehler der
@@ -297,7 +300,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_mqtt'])) {
    gleicher id) und diese Positivliste. Fehlt ein Name hier, ist der Reiter
    sichtbar und anklickbar - aber nach jedem Absenden springt die Seite
    zurueck auf Einstellungen. */
-$ac_muster = '/^tab-(settings|mqtt|loxone|shots|test|log)$/';
+$ac_muster = '/^tab-(settings|schaubild|mqtt|loxone|shots|test|log)\z/';
 $ac_tab = preg_match($ac_muster, (string) (isset($_POST['activetab']) ? $_POST['activetab'] : '')) ? $_POST['activetab'] : 'tab-settings';
 if (isset($_GET['form']) && preg_match($ac_muster, 'tab-' . $_GET['form'])) {
     $ac_tab = 'tab-' . $_GET['form'];
@@ -411,6 +414,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['ansage_speichern'])) 
     elseif ($ac_ao) { $ac_saved = true; $ac_note = trim(cam_t('ANSAGEPLUGIN.M_OK') . ' ' . implode(' ', $ac_ah)); }
     else { $ac_err = cam_t('ANSAGEPLUGIN.M_FEHL'); }
     $ac_tab = 'tab-settings';
+}
+$ac_schau = require __DIR__ . '/schaubild_linie.php';
+function ac_schaubild_felder()
+{
+    return '<input data-role="none" type="hidden" name="ac_schaubild" value="1"><input data-role="none" type="hidden" name="activetab" value="tab-schaubild"><input data-role="none" type="hidden" name="formtoken" value="' . ac_e(cam_formtoken()) . '">';
+}
+if ($_SERVER['REQUEST_METHOD'] === 'GET') {
+    schaubild_abruf($ac_schau, ac_schaubild_felder());
+} elseif (isset($_POST['ac_schaubild'])) {
+    list($ac_sok, $ac_ssatz) = schaubild_absenden($ac_schau, $_POST);
+    if ($ac_sok) { $ac_note = ac_e($ac_ssatz); } else { $ac_err = ac_e($ac_ssatz); }
+    $ac_tab = 'tab-schaubild';
 }
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_endpunkt'])) {
     $ac_ep = cam_config();
@@ -953,7 +968,14 @@ if ($ac_rahmen) {
 .acw .sm-hilfe { font-size: 0.85em; color: #555; margin: 4px 0 0; max-width: 640px; }
 .acw .sm-h3 { color: #4f7d17; font-size: 1.0em; font-weight: 700; margin: 16px 0 2px; }
 .acw .sm-knopfreihe { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0 4px; align-items: stretch; }
-.acw .sm-knopfreihe form { margin: 0; display: flex; }
+.acw .sm-knopfreihe form { margin: 0; display: flex; flex-wrap: wrap; gap: 10px; max-width: 100%; }
+.acw .sm-knopfreihe form > label, .acw .sm-knopfreihe form > input { align-self: center; }
+@media (max-width: 640px) {
+    .acw .sm-knopfreihe .sm-btn, .acw a.sm-btn, .acw button.sm-btn { min-width: 0; max-width: 100%; box-sizing: border-box; white-space: normal; flex-shrink: 1; }
+    .acw select[data-role], .acw textarea[data-role], .acw input[data-role] { max-width: 100%; box-sizing: border-box; }
+    .acw label { white-space: normal; }
+    .acw code, .acw .sm-mono { overflow-wrap: anywhere; }
+}
 .acw .sm-knopfreihe .sm-btn { flex: 0 0 auto; min-width: 250px; text-align: center;
     display: inline-flex; align-items: center; justify-content: center; line-height: 1.25; }
 .acw .sm-legende { display: flex; flex-wrap: wrap; gap: 14px; margin: 10px 0 2px; font-size: 0.86em; color: #555; }
@@ -1137,6 +1159,7 @@ $ac_k_herz = (int) $ac_k['herz_min'];
      Seite bedienbar. -->
 <div class="sm-tabs">
     <a class="sm-tab<?= $ac_tab === 'tab-settings' ? ' sm-active' : '' ?>" data-pane="tab-settings" href="index.php?form=settings"><?php echo cam_t('REITER.EINSTELLUNGEN'); ?></a>
+    <a class="sm-tab<?= $ac_tab === 'tab-schaubild' ? ' sm-active' : '' ?>" data-pane="tab-schaubild" data-ziel="tab-schaubild" href="index.php?form=schaubild"><?php echo cam_t('SCHAUBILD.REITER'); ?></a>
     <a class="sm-tab<?= $ac_tab === 'tab-mqtt' ? ' sm-active' : '' ?>" data-pane="tab-mqtt"     href="index.php?form=mqtt"><?php echo cam_t('REITER.MQTT'); ?></a>
     <a class="sm-tab<?= $ac_tab === 'tab-loxone' ? ' sm-active' : '' ?>" data-pane="tab-loxone"   href="index.php?form=loxone"><?php echo cam_t('REITER.LOXONE'); ?></a>
     <a class="sm-tab<?= $ac_tab === 'tab-shots' ? ' sm-active' : '' ?>" data-pane="tab-shots"    href="index.php?form=shots"><?php echo cam_t('REITER.AUFNAHMEN'); ?></a>
@@ -2034,6 +2057,12 @@ foreach (cam_kameras() as $ac_kamgal):
 </form>
 </div>
 
+<!-- ================= Schaubild ================= -->
+<div class="sm-pane<?= $ac_tab === 'tab-schaubild' ? ' sm-active' : '' ?>" id="tab-schaubild">
+<h2><?php echo cam_t('SCHAUBILD.REITER'); ?></h2>
+<?= schaubild_reiter_html($ac_schau, ac_schaubild_felder()) ?>
+</div>
+
 <!-- ================= Test ================= -->
 <div class="sm-pane<?= $ac_tab === 'tab-test' ? ' sm-active' : '' ?>" id="tab-test">
 <h2><?php echo cam_t('REITER.TEST'); ?></h2>
@@ -2042,6 +2071,8 @@ foreach (cam_kameras() as $ac_kamgal):
 <div class="sm-small"><?php echo cam_t('TEST.SELBSTTEST_TEXT'); ?></div>
 <?php
 $ac_pr = cam_pruefungen();
+list($ac_sbok, $ac_sbsatz) = schaubild_pruefzeile($ac_schau);
+$ac_pr[] = array($ac_sbok ? 1 : 0, cam_t('SCHAUBILD.PRUEFUNG'), ac_e($ac_sbsatz));
 /* Haken, Kreuze und Hinweise getrennt zaehlen.
    Bis 1.9.7 galt alles als bestanden, was kein Kreuz war - aus 4 Haken, 3
    Kreuzen und 4 Hinweisen wurde "8 von 11". Ein Hinweis ist fuer "geht mich
@@ -2207,6 +2238,7 @@ $ac_cerr_z = cam_datei_ende($ac_cerr, 80); ?>
     }); });
 })();
 </script>
+<script src="beschriftung.js?v=<?= (int) @filemtime(__DIR__ . '/beschriftung.js') ?>" defer></script>
 <?php
 if ($ac_rahmen) {
     LBWeb::lbfooter();

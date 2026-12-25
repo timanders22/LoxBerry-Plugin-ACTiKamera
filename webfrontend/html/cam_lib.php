@@ -2,6 +2,7 @@
 require_once __DIR__ . '/sprachausgabe.php';     // Stamm, fuer die Vorgaben der Sprachansagen schon beim ersten Lesen der Konfiguration
 require_once __DIR__ . '/meldung.php';     // Statusmeldungen an SignalBot (seit 1.9.48)
 require_once __DIR__ . '/sicherung.php';         // gemeinsames Sicherungsmodul (seit 1.9.42)
+require_once __DIR__ . '/schaubild.php';
 require_once __DIR__ . '/haus_bereiche.php';     // gemeinsame Bereiche unter haus/ (seit 1.9.48, Regeln/07)
 /**
  * ACTi Kamera - gemeinsame Bibliothek
@@ -168,7 +169,13 @@ function cam_kname($id)
  */
 function cam_ordner($id, $art)
 {
-    $d = cam_datadir() . '/' . $art . cam_sx($id);
+    return cam_datadir() . '/' . $art . cam_sx($id);
+}
+
+/** Dasselbe fuer die schreibenden Wege: legt den Ordner an, wenn er fehlt. */
+function cam_ordner_anlegen($id, $art)
+{
+    $d = cam_ordner($id, $art);
     if (!is_dir($d)) {
         @mkdir($d, 0775, true);
     }
@@ -748,6 +755,7 @@ function cam_thema_pruefen($s)
  */
 function cam_wert_pruefen($schluessel, $wert)
 {
+    if ($schluessel === 'schaubild') { return schaubild_block_ok($wert) ? '' : 'schaubild'; }
     $ac_aw = cam_ansage_wert($schluessel, $wert);     // 1.9.35
     if ($ac_aw !== null) { return $ac_aw ? '' : 'ansage'; }
     $r = cam_regel($schluessel);
@@ -1850,7 +1858,7 @@ function cam_ansage_schluessel()
 /** Die Vorgaben: nie gesetzt = ab Werk EIN. Ein gespeicherter Block bleibt, auch 'aus'. */
 function cam_ansage_vorgaben()
 {
-    return array('tts' => ansage_werk_block(), 'ansage_regeln' => ansage_regeln_vorgaben(), 'ansage_haken' => array('kamera' => 1), 'meldung' => meld_vorgaben(cam_meld_haken_vorgabe(), cam_meld_haken_vorgabe()), 'ansage_token_herkunft' => array(), 'ansage_aus_datei' => 0);
+    return array('tts' => ansage_werk_block(), 'ansage_regeln' => ansage_regeln_vorgaben(), 'ansage_haken' => array('kamera' => 1), 'meldung' => meld_vorgaben(cam_meld_haken_vorgabe(), cam_meld_haken_vorgabe()), 'ansage_token_herkunft' => array(), 'ansage_aus_datei' => 0, 'schaubild' => schaubild_vorgaben());
 }
 
 /** Wertpruefung fuer die Sprachansagen: null = nicht meine Schluessel, sonst tauglich ja/nein. */
@@ -2244,6 +2252,7 @@ function cam_erreichbarkeit($id = 1)
     $z['fehler'] = $gut ? 0 : ((int) $z['fehler'] + 1);
     $z['geprueft'] = date('c');
     $z['grund'] = $gut ? '' : ($err !== '' ? $err : 'HTTP ' . (int) $code);
+    $z['wechsel'] = cam_wechsel_fort(isset($z['wechsel']) ? $z['wechsel'] : array(), (int) $z['erreichbar'], time());
     cam_betrieb_schreiben($z, $id);
     if (!$gut) {
         cam_log(cam_kname($id) . ' antwortet nicht (' . $z['fehler']
@@ -2267,6 +2276,16 @@ function cam_erreichbarkeit($id = 1)
         }
     }
     return $z;
+}
+
+/** Wann die Kamera ausfiel und wiederkam: array(array(Unixzeit, 1|0), ...), zwei Tage und der Stand davor. */
+function cam_wechsel_fort($w, $jetzt_da, $ts)
+{
+    $w = is_array($w) ? array_values(array_filter($w, 'is_array')) : array();
+    $letzter = $w ? end($w) : null;
+    if ($letzter === null || (int) $letzter[1] !== $jetzt_da) { $w[] = array($ts, $jetzt_da); }
+    while (count($w) > 1 && ((int) $w[1][0] < $ts - 172800 || count($w) > 200)) { array_shift($w); }
+    return $w;
 }
 
 function cam_betrieb_schreiben(array $z, $id = 1)
@@ -3166,7 +3185,7 @@ function cam_snapshot($anlass = 'manuell', $id = 1)
             ? ' Tipp: Benutzer/Passwort pruefen und im Reiter Test die Anmeldearten durchprobieren.' : '';
         return array(0, 'Kein Bild erhalten: ' . $err . $hinweis);
     }
-    $dir = cam_ordner($id, 'bilder');
+    $dir = cam_ordner_anlegen($id, 'bilder');
     // Millisekunden im Namen: Klingel und Bewegung koennen in derselben
     // Sekunde ausloesen. Bei gleichem Anlass waere der Name sonst identisch
     // und die zweite Aufnahme ueberschriebe die erste.
@@ -3231,7 +3250,7 @@ function cam_clip($anlass = 'klingel', $id = 1)
     $sx = cam_sx($id);
     $sek = max(2, min(60, (int) $cfg['clip_seconds']));
     $fps = max(1, min(5, (int) $cfg['clip_fps']));
-    $dir = cam_ordner($id, 'clips') . '/' . date('Ymd_His') . '_' . preg_replace('/[^a-z0-9]/i', '', $anlass);
+    $dir = cam_ordner_anlegen($id, 'clips') . '/' . date('Ymd_His') . '_' . preg_replace('/[^a-z0-9]/i', '', $anlass);
     @mkdir($dir, 0775, true);
     $nr = 0;          // fortlaufende Nummer im Ordner
     $n = 0;           // wirklich geschriebene Bilder
@@ -3502,7 +3521,7 @@ function cam_timelapse($id = 1)
         cam_log('FEHLER Zeitraffer ' . cam_kname($id) . ': ' . $err);
         return array(0, $err);
     }
-    $dir = cam_ordner($id, 'timelapse');
+    $dir = cam_ordner_anlegen($id, 'timelapse');
     $name = date('Y-m-d') . '.jpg';
     // Unteilbar (C6), wie Schnappschuss und Bildserie.
     if (!cam_schreibe_unteilbar($dir . '/' . $name, $body)) {
@@ -6016,6 +6035,7 @@ function cam_sicherung_beschreibung()
         'ansage_haken' => sicherung_block(array('kamera')),
         'meldung'      => meld_sicherung_knoten(cam_ansage_anlaesse(), cam_meld_k()),     // 1.9.48
         'notify' => sicherung_block(array('push', 'push_minutes')),
+        'schaubild' => schaubild_sicherung_knoten(array('t' => 'cam_t')),
     );
     foreach (cam_sicherung_fehlen_darf() as $s) {
         if (!isset($schluessel[$s])) { $schluessel[$s] = array(); }
@@ -6451,7 +6471,7 @@ function cam_testpush($quelle)
     }
     $ok = @file_put_contents($t . '/ptest', (string) time()) !== false;
     $wege = array('http' => 'ueber den Endpunkt (Aktionstoken)', 'knopf' => 'ueber den Knopf im Reiter Test',
-                  'mqtt' => 'ueber MQTT (Befehlsbruecke)');
+                  'mqtt' => 'ueber MQTT (Befehlsbruecke)', 'schaubild' => 'ueber den Reiter Schaubild');
     cam_log('Test-Pushnachricht ausgeloest ' . (isset($wege[$quelle]) ? $wege[$quelle] : 'ueber ' . (string) $quelle)
         . ($ok ? ' - PTEST=1 fuer 5 Minuten' : ' - der Merker liess sich NICHT schreiben: ' . $t . '/ptest'));
     if ($ok) {
@@ -6461,6 +6481,12 @@ function cam_testpush($quelle)
 }
 
 /* ---------------- Abgekoppelte Aufnahme (E-E3, E-E4, Pflicht N4) ---------------- */
+
+/** Der Weg einer abgekoppelten Aufnahme fuer das Protokoll. */
+function cam_aufnahme_weg($quelle)
+{
+    return $quelle === 'schaubild' ? 'ueber den Reiter Schaubild' : 'ueber MQTT';
+}
 
 /** Wo die Sperre einer laufenden Bildserie liegt (je Kamera, Zwischenspeicher). */
 function cam_clip_sperre($id)
@@ -6552,7 +6578,7 @@ function cam_aufnahme_starten($art, $kamera, $anlass, $quelle = 'mqtt')
     }
     $rest = cam_pause_nehmen($kamera);
     if ($rest > 0) {
-        cam_log('Aufnahme ueber MQTT abgelehnt: Mindestpause, noch ' . (int) $rest . ' s (Kamera ' . $kamera . ')');
+        cam_log('Aufnahme ' . cam_aufnahme_weg($quelle) . ' abgelehnt: Mindestpause, noch ' . (int) $rest . ' s (Kamera ' . $kamera . ')');
         return array('ok' => false, 'grund' => 'Mindestpause, noch ' . (int) $rest . ' s');
     }
     $skript = cam_cron_pfad();
@@ -6568,10 +6594,10 @@ function cam_aufnahme_starten($art, $kamera, $anlass, $quelle = 'mqtt')
     $rc = 1;
     @exec($voll, $aus, $rc);
     if ($rc !== 0) {
-        cam_log('Aufnahme ueber MQTT liess sich nicht starten (' . $art . ', Kamera ' . $kamera . ', rc ' . (int) $rc . ')');
+        cam_log('Aufnahme ' . cam_aufnahme_weg($quelle) . ' liess sich nicht starten (' . $art . ', Kamera ' . $kamera . ', rc ' . (int) $rc . ')');
         return array('ok' => false, 'grund' => 'Start fehlgeschlagen');
     }
-    cam_log('Aufnahme ueber MQTT (Befehlsbruecke) uebergeben: ' . ($art === 'clip' ? 'Bildserie' : 'Bild')
+    cam_log('Aufnahme ' . cam_aufnahme_weg($quelle) . ($quelle === 'mqtt' ? ' (Befehlsbruecke)' : '') . ' uebergeben: ' . ($art === 'clip' ? 'Bildserie' : 'Bild')
         . ', ' . cam_kname($kamera) . ', Anlass ' . $anlass);
     return array('ok' => true, 'grund' => '');
 }
@@ -6591,17 +6617,17 @@ function cam_aufnahme_lauf(array $args)
     $anlass = isset($args[2]) ? (string) $args[2] : '';
     $quelle = isset($args[3]) ? (string) $args[3] : '';
     if (($art !== 'foto' && $art !== 'clip') || !preg_match('/^[1-4]\z/', $kroh)
-        || !preg_match('/^[a-z0-9]{1,20}\z/', $anlass) || $quelle !== 'mqtt') {
-        fwrite(STDERR, "cam_cron.php --aufnahme: Aufruf ungueltig (foto|clip, Kamera 1-4, Anlass a-z0-9, Quelle mqtt)\n");
+        || !preg_match('/^[a-z0-9]{1,20}\z/', $anlass) || !in_array($quelle, array('mqtt', 'schaubild'), true)) {
+        fwrite(STDERR, "cam_cron.php --aufnahme: Aufruf ungueltig (foto|clip, Kamera 1-4, Anlass a-z0-9, Quelle mqtt|schaubild)\n");
         return 2;
     }
     $kamera = (int) $kroh;
     if (cam_upgrade_laeuft()) {
-        cam_log('Aufnahme ueber MQTT ausgelassen: die Aktualisierung laeuft (' . $art . ', Kamera ' . $kamera . ').');
+        cam_log('Aufnahme ' . cam_aufnahme_weg($quelle) . ' ausgelassen: die Aktualisierung laeuft (' . $art . ', Kamera ' . $kamera . ').');
         return 0;
     }
     if (!in_array($kamera, cam_kameras(), true)) {
-        cam_log('Aufnahme ueber MQTT ausgelassen: Kamera ' . $kamera . ' ist nicht eingerichtet.');
+        cam_log('Aufnahme ' . cam_aufnahme_weg($quelle) . ' ausgelassen: Kamera ' . $kamera . ' ist nicht eingerichtet.');
         return 0;
     }
     $p = cam_paths();
@@ -6613,7 +6639,7 @@ function cam_aufnahme_lauf(array $args)
         $fh = @fopen(cam_clip_sperre($kamera), 'ce');
         if ($fh !== false && !flock($fh, LOCK_EX | LOCK_NB)) {
             fclose($fh);
-            cam_log('Bildserie ueber MQTT ausgelassen: fuer ' . cam_kname($kamera) . ' laeuft schon eine.');
+            cam_log('Bildserie ' . cam_aufnahme_weg($quelle) . ' ausgelassen: fuer ' . cam_kname($kamera) . ' laeuft schon eine.');
             return 0;
         }
     }
@@ -6622,7 +6648,7 @@ function cam_aufnahme_lauf(array $args)
     } else {
         list($ok, $info) = cam_snapshot($anlass, $kamera);
     }
-    cam_log(($art === 'clip' ? 'Bildserie' : 'Bild') . ' ueber MQTT (Befehlsbruecke): OK=' . (int) $ok . ' '
+    cam_log(($art === 'clip' ? 'Bildserie' : 'Bild') . ' ' . cam_aufnahme_weg($quelle) . ($quelle === 'mqtt' ? ' (Befehlsbruecke)' : '') . ': OK=' . (int) $ok . ' '
         . $info . ' (Kamera ' . $kamera . ', Anlass ' . $anlass . ')');
     if (is_resource($fh)) {
         flock($fh, LOCK_UN);

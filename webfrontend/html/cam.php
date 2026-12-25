@@ -25,6 +25,8 @@
  * Loxone-Projektdatei.
  */
 
+require_once __DIR__ . '/eingaben.php';
+eingaben_pruefen();
 require_once __DIR__ . '/cam_lib.php';
 
 /* Diese Datei liegt im UNANGEMELDETEN Baum. Sie liest die Konfiguration,
@@ -261,6 +263,7 @@ if (isset($_GET['test'])) {
    (A10). */
 if (isset($_GET['ptest'])) {
     $ac_pt = cam_testpush('http');
+    schaubild_band_merken('http', 'testpush', '', $ac_pt['ok'], $ac_pt['grund']);
     header('Content-Type: text/plain; charset=utf-8');
     if (!$ac_pt['ok']) {
         header('HTTP/1.1 500 Internal Server Error');
@@ -284,6 +287,7 @@ $ergebnis = '';
 if (isset($_GET['foto']) || isset($_GET['clip'])) {
     $ac_rest = cam_pause_nehmen($ac_kam);
     if ($ac_rest > 0) {
+        schaubild_band_merken('http', isset($_GET['foto']) ? 'foto' : 'clip', $anlass . ($ac_kam > 1 ? ' ' . $ac_kam : ''), false, 'Mindestpause, noch ' . (int) $ac_rest . ' s');
         ac_weg('Mindestpause, noch ' . (int) $ac_rest . ' s (Kamera ' . $ac_kam . ')');
         /* 429 statt 200: ein abgewiesener Aufruf sah auf der Leitung aus wie
            ein geglueckter, und jede Zwischenstelle, die auf den Code sieht,
@@ -299,11 +303,13 @@ if (isset($_GET['foto'])) {
     list($ok, $info) = cam_snapshot($anlass, $ac_kam);
     ac_weg('Bild OK=' . (int) $ok . ' ' . $info . ' (Kamera ' . $ac_kam . ', Anlass ' . $anlass . ')');
     $ergebnis = 'FOTO;OK=' . $ok . ';INFO=' . $info;
+    schaubild_band_merken('http', 'foto', $anlass . ($ac_kam > 1 ? ' ' . $ac_kam : ''), $ok, $ok ? '' : 'Kein Bild erhalten, siehe Protokoll');
 }
 if (isset($_GET['clip'])) {
     list($ok, $info) = cam_clip($anlass, $ac_kam);
     ac_weg('Bildserie OK=' . (int) $ok . ' ' . $info . ' (Kamera ' . $ac_kam . ', Anlass ' . $anlass . ')');
     $ergebnis = 'CLIP;OK=' . $ok . ';INFO=' . $info;
+    schaubild_band_merken('http', 'clip', $anlass . ($ac_kam > 1 ? ' ' . $ac_kam : ''), $ok, $ok ? '' : 'Keine Bildserie erhalten, siehe Protokoll');
 }
 if (isset($_GET['timelapse'])) {
     list($ok, $info) = cam_timelapse($ac_kam);

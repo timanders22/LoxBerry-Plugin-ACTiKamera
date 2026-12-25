@@ -1,6 +1,6 @@
 # LoxBerry-Plugin: ACTi Kamera
 
-Version 1.9.50 · LoxBerry ab 3.0 · PHP 7.4 und 8.x
+Version 1.9.51 · LoxBerry ab 3.0 · PHP 7.4 und 8.x
 
 Holt Bilder von einer **ACTi-Netzwerkkamera** (E-Serie und alle Modelle mit der
 klassischen CGI-Schnittstelle) und stellt sie Loxone bereit — **ohne dass
@@ -12,6 +12,14 @@ in jedem Backup und jeder Kopie, die man weitergibt. Mit diesem Plugin ruft Loxo
 nur noch `cam.php?foto=1&token=…` auf; die Zugangsdaten bleiben auf dem LoxBerry.
 
 Kompatibel mit LoxBerry 3.x und **LoxBerry 4** (reines PHP, PHP 7.4 und 8.x).
+
+## Neu in 1.9.51
+
+- **Reiter „Schaubild“:** Er zeigt den heutigen Tag als Ereignisleiste (Bilder und Bildserien nach Anlass, dazu die Zeiten, in denen die Kamera nicht antwortete), die sechs jüngsten Aufnahmen mit Bild aus dem vorhandenen Archiv und je Kamera den Stand der Erreichbarkeitsprüfung. Bild, Bildserie und Test-Push lassen sich dort auslösen; ab Werk ist nur das Ansehen und Probieren an, gesendet wird erst mit dem Haken im Reiter. Ist für den Bildabruf ein Kennwort gesetzt, stehen die Bilder nur im Reiter „Aufnahmen“, damit das Kennwort nicht in die Seite gelangt. Der Minutentakt merkt sich dafür in seiner Zustandsdatei, wann die Kamera ausfiel und wiederkam; er fragt sie nicht öfter als bisher.
+- Das Protokoll nennt bei Aufnahme und Test-Push aus dem Schaubild diesen Reiter als Weg.
+- Beschriftungen sind mit ihrem Eingabefeld verbunden: Ein Klick auf den Text setzt den Cursor in das Feld, und ein Vorleseprogramm nennt es.
+- Kommt ein Eingabewert als Liste statt als Text, antwortet das Plugin mit „400“ und einer Erklärung statt mit einer PHP-Meldung.
+- Reiter *Test*: Ist ein Eintrag der Sprachausgabe ungültig, nennt die Prüfzeile ihn samt Grund. Bisher stand dort nur, dass die Ansage aus ist.
 
 ## Neu in 1.9.50
 
