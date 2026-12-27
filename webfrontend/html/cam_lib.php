@@ -4,6 +4,7 @@ require_once __DIR__ . '/meldung.php';     // Statusmeldungen an SignalBot (seit
 require_once __DIR__ . '/sicherung.php';         // gemeinsames Sicherungsmodul (seit 1.9.42)
 require_once __DIR__ . '/schaubild.php';
 require_once __DIR__ . '/haus_bereiche.php';     // gemeinsame Bereiche unter haus/ (seit 1.9.48, Regeln/07)
+require_once __DIR__ . '/gesund.php';
 /**
  * ACTi Kamera - gemeinsame Bibliothek
  *
@@ -5204,7 +5205,7 @@ function cam_mqtt_zustand_pruefen()
     if (!isset($d['Mqtt'])) { return $aus; }
     $aus['gefunden'] = true;
     $aus['udpport'] = isset($d['Mqtt']['Udpinport']) ? (int) $d['Mqtt']['Udpinport'] : 0;
-    $aus['autostart'] = !empty($d['Mqtt']['Gatewayautostart']); // 1.9.3: richtiger Schluessel - 'Autostart' gibt es nicht, die Warnung kam deshalb immer
+    $aus['autostart'] = gesund_autostart(isset($d['Mqtt']['Gatewayautostart']) ? $d['Mqtt']['Gatewayautostart'] : null);
     /* Die FASSUNG des Gateways, ab Werk 1. Sie entscheidet, was der Anwender
      * eintragen muss: unter V1 jedes Thema von Hand, ab V2 erscheint die
      * Themengruppe von selbst in den Subscriptions. Ohne diese Zeile
@@ -6320,74 +6321,16 @@ function cam_mqtt_namenstabelle(array $cfg)
 
 /* ---------------- Gateway V2: Selbsttest der Haken (Nachtwelle N4, 1.9.34) ---------------- */
 
-/**
- * Die Abos des MQTT-Gateways V2 aus config/system/subscriptions.json (Subscriptions[].Id je Thema, Noncached):
- * array(Thema => Noncached ja/nein), null = nicht lesbar. Form wie MGiSmart 1.1.28 mg_v2_abos() und Govee 0.9.30
- * gv_mqtt_v2_haken_lage(); die Datei liest cam_v2_haken_lage().
- */
+/** Die angehakten Themen des MQTT-Gateways V2 (gesund.php): Thema => Noncached, null = nicht lesbar. */
 function cam_v2_abos($daten)
 {
-    if (!is_array($daten)) {
-        return null;
-    }
-    $liste = array();
-    foreach (array('Subscriptions', 'subscriptions') as $s) {
-        if (isset($daten[$s]) && is_array($daten[$s])) {
-            $liste = $daten[$s];
-            break;
-        }
-    }
-    $abo = array();
-    foreach ($liste as $e) {
-        if (!is_array($e)) {
-            continue;
-        }
-        $id = '';
-        foreach (array('Id', 'id', 'Topic', 'topic') as $k) {
-            if (isset($e[$k]) && is_string($e[$k])) {
-                $id = $e[$k];
-                break;
-            }
-        }
-        if ($id === '') {
-            continue;
-        }
-        $nc = false;
-        foreach (array('Noncached', 'noncached') as $k) {
-            if (isset($e[$k])) {
-                $nc = ($e[$k] === true || in_array(strtolower(trim((string) $e[$k])), array('1', 'true', 'yes', 'on'), true));
-            }
-        }
-        $abo[$id] = $nc;
-    }
-    return $abo;
+    return gesund_abos($daten);
 }
 
-/**
- * Soll gegen Ist, rein (liest nichts): array(1|0, fehlt[], noncached_fehlt[], noncached_zu_viel[], angehakt, soll).
- * Soll je Zeile array('thema' => volles Thema, 'name' => Gateway-Name, 'noncached' => bool). Noncached wird in
- * beide Richtungen verglichen: fehlt es, reicht das Gateway einen gleichen Wert nicht weiter; steht es zu viel, geht
- * jeder Wert erneut an den Miniserver.
- */
+/** Soll gegen Ist (gesund.php): array(1|0, fehlt, noncached_fehlt, noncached_zu_viel, angehakt, soll). */
 function cam_v2_haken_abgleich(array $soll, array $abo)
 {
-    $fehlt = array();
-    $nc_fehlt = array();
-    $nc_zuviel = array();
-    $da = 0;
-    foreach ($soll as $e) {
-        if (!array_key_exists($e['thema'], $abo)) {
-            $fehlt[] = $e['name'];
-            continue;
-        }
-        $da++;
-        if ($e['noncached'] && !$abo[$e['thema']]) {
-            $nc_fehlt[] = $e['name'];
-        } elseif (!$e['noncached'] && $abo[$e['thema']]) {
-            $nc_zuviel[] = $e['name'];
-        }
-    }
-    return array(($fehlt || $nc_fehlt || $nc_zuviel) ? 0 : 1, $fehlt, $nc_fehlt, $nc_zuviel, $da, count($soll));
+    return gesund_haken_abgleich($soll, $abo);
 }
 
 /**
@@ -6450,6 +6393,55 @@ function cam_v2_haken_lage($cfg = null)
         $txt .= ' ' . sprintf(cam_t('TEST.V2_NC_ZUVIEL'), implode(', ', $nc_zuviel));
     }
     return array($ok, $txt);
+}
+
+/** Fakten fuer den Healthcheck (gesund.php). Liest nur: cam_datadir() legt Ordner an und bleibt deshalb aus. */
+function cam_gesund_lage()
+{
+    $p = cam_paths();
+    $cfg = cam_config(false);
+    $roh = is_file($p['config']) ? json_decode((string) @file_get_contents($p['config']), true) : array();
+    $b = array(gesund_b_konfig(!is_array($roh) || (cam_config_eingerichtet() && !cam_hat_token($roh))));
+    $ordner = $p['archiv'];
+    $eigen = trim((string) $cfg['archiv_pfad']);
+    if ($eigen !== '') {
+        if (is_dir($eigen) && is_writable($eigen)) {
+            $ordner = rtrim($eigen, '/');
+        } else {
+            $b[] = array(4, cam_t('GESUND.ORDNER'));
+        }
+    }
+    $herz = cam_json_lesen($ordner . '/herzschlag.json');
+    $ts = isset($herz['herz']) ? strtotime((string) $herz['herz']) : false;
+    $alter = $ts ? max(0, time() - $ts) : -1;
+    $lauf = gesund_b_alter('LAUF', $alter, 900, 300);
+    $takt = max(0, (int) $cfg['pruef_minuten']);
+    $lb = gesund_laufzeit();
+    $kameras = 0;
+    $fehlt = array();
+    $stumm = array();
+    foreach (cam_kameras() as $id) {
+        $k = cam_kcfg($id);
+        if (trim((string) $k['host']) === '') { continue; }
+        $kameras++;
+        if ($k['pass'] !== '' && $k['user'] === '') { $fehlt[] = cam_t('TEXT.BENUTZER') . ' (' . cam_kname($id) . ')'; }
+        $z = cam_json_lesen($ordner . '/betrieb' . cam_sx($id) . '.json') + array('fehler' => 0);
+        list($da, $alt) = cam_erreichbar_gealtert($z, $takt);
+        if ($alt && $lauf === null && ($lb < 0 || $lb > 3 * $takt * 60)) {
+            $b[] = array(4, cam_kname($id) . ': ' . cam_t('BILD.PRUEFUNG_ALT'));
+        } elseif (!$alt && $takt > 0 && $da === 0 && (int) $z['fehler'] >= 3) {
+            $stumm[] = cam_kname($id);
+        }
+    }
+    if ($kameras > 0) {
+        array_push($b, $lauf, gesund_b_fehlt($fehlt), gesund_b_stumm($stumm));
+    } elseif ($b[0] === null) {
+        $b[] = gesund_b_einrichten(cam_t('TEXT.ADRESSE_IP_ODER_HOSTNAME'));
+    }
+    $mqtt = !empty($cfg['mqtt_enabled']);
+    return array('bereit' => $kameras > 0, 'befunde' => $b,
+        'gut' => gesund_gut('LAUF', $alter, $takt === 0 ? cam_t('GESUND.PRUEFUNG_AUS') : ''),
+        'mqtt' => $mqtt ? 'udp' : '', 'haken' => $mqtt ? cam_v2_haken_soll($cfg) : null);
 }
 
 /* ---------------- Test-Push (A4, A10; E-E6, E-E17) ---------------- */
