@@ -152,6 +152,7 @@ if (cam_bruecke_laden()) {
  * ERREICHBAR (cam_mqtt_lebenszeichen(), E-E7) - nie retained. */
 cam_herzschlag();
 cam_mqtt_lebenszeichen();
+meld_glocke(null, $p['datadir'], $p['lbhome'] . '/libs/phplib/loxberry_log.php');     // was der Webserver nicht annahm
 
 $heute = date('Y-m-d');
 $jetzt_min = (int) date('H') * 60 + (int) date('i');
@@ -222,13 +223,12 @@ cam_livebild_reste();
  * derselben Zustandsdatei - ein eigener Merker unter /tmp waere nach jedem
  * Neustart weg, und die Pruefung liefe dann oefter als eingestellt. */
 $ac_takt = max(0, (int) $ac_lauf_cfg['pruef_minuten']);
-if ($ac_takt > 0) {
-    foreach (cam_kameras() as $ac_id) {
-        $ac_b = cam_betrieb($ac_id);
-        $ac_letzte = $ac_b['geprueft'] !== '' ? strtotime((string) $ac_b['geprueft']) : false;
-        if ($ac_letzte === false || (time() - $ac_letzte) >= $ac_takt * 60) {
-            cam_erreichbarkeit($ac_id);
-        }
+for ($ac_id = 1; $ac_id <= CAM_MAX; $ac_id++) {
+    if ($ac_takt === 0 || !in_array($ac_id, cam_kameras(), true)) { cam_betrieb_still($ac_id); continue; }
+    $ac_b = cam_betrieb($ac_id);
+    $ac_letzte = $ac_b['geprueft'] !== '' ? strtotime((string) $ac_b['geprueft']) : false;
+    if ($ac_letzte === false || (time() - $ac_letzte) >= $ac_takt * 60) {
+        cam_erreichbarkeit($ac_id);
     }
 }
 

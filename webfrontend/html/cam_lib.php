@@ -1018,6 +1018,7 @@ function cam_config_save(array $cfg, $quittieren = true)
        Zweitschrift entsteht erst, wenn cam.json zurueckgelesen denselben
        Inhalt traegt - eine halb geschriebene Konfiguration darf nie die
        Zweitschrift ersetzen. */
+    $vorher = cam_adressen(cam_config(false));
     if (!cam_datei_schreiben($p['config'], $json, 0600)) {
         return false;
     }
@@ -1054,7 +1055,25 @@ function cam_config_save(array $cfg, $quittieren = true)
             . 'traegt kein Aktionstoken, die Zweitschrift schon.');
         cam_selbstheilung($ac_alt);
     }
+    $nachher = cam_adressen($cfg);
+    $stand = array();
+    foreach ($vorher as $n => $a) { $stand[$a] = meld_merker_lesen(cam_zustandsdatei($n)); }
+    foreach ($nachher as $n => $a) {     // was gemeldet ist, geht mit der Kamera an ihre neue Nummer
+        if (isset($stand[$a]) && (!isset($vorher[$n]) || $vorher[$n] !== $a)) { meld_merker_schreiben(cam_zustandsdatei($n), $stand[$a]); }
+    }
+    meld_umziehen($vorher, $nachher, cam_ansage_k());
     return true;
+}
+
+/** Je eingerichteter Kamera ihre Adresse. */
+function cam_adressen(array $cfg)
+{
+    $a = array();
+    for ($i = 1; $i <= CAM_MAX; $i++) {
+        $h = isset($cfg['host' . cam_sx($i)]) ? trim((string) $cfg['host' . cam_sx($i)]) : '';
+        if ($h !== '') { $a[$i] = $h; }
+    }
+    return $a;
 }
 
 /** Leere Objekte des Rohtextes ($o, json_decode ohne true) im Feld $a wieder als Objekt fuehren (11.11.2026),
@@ -1819,13 +1838,12 @@ function cam_melden($schwere, $text)
     /* bis 1.9.34: das erste Laden des SDK laeuft hier im Bereich dieser Funktion, loxberry_system.php setzt dabei $p (Zeile 18). Danach war $p['plugin'] leer,
      * notify_ext() verwarf die Meldung ("Notification: Missing parameters" auf stderr), und im Cron war es immer das erste Laden. */
     $p = cam_paths();
-    notify_ext(array(
+    return meld_glocke(array(
         'PACKAGE'  => $p['ordner'],
         'NAME'     => 'ACTi Kamera',
         'MESSAGE'  => (string) $text,
         'SEVERITY' => $s,
-    ));
-    return true;
+    ), cam_paths()['datadir']);
 }
 
 function cam_zustandsdatei($id = 1)
@@ -1843,9 +1861,10 @@ function cam_herzdatei()
     return cam_datadir() . '/herzschlag.json';
 }
 
-function cam_betrieb($id = 1)
+function cam_betrieb($id = 1, $datei = null)
 {
-    $d = cam_json_lesen(cam_zustandsdatei($id));
+    $d = json_decode(meld_merker_lesen($datei === null ? cam_zustandsdatei($id) : $datei), true);
+    $d = is_array($d) ? $d : array();
     $d += array('erreichbar' => -1, 'fehler' => 0, 'geprueft' => '', 'grund' => '');
     return $d;
 }
@@ -2085,25 +2104,18 @@ function cam_ansage_warte($fn)
 {
     $d = cam_paths()['datadir'];
     if (!is_dir($d)) { @mkdir($d, 0775, true); }
-    $f = $d . '/ansage_warte.json';
-    $h = @fopen($f, 'c+');
-    if ($h === false) { return null; }
-    if (!flock($h, LOCK_EX)) { fclose($h); return null; }
+    $h = meld_auf($d . '/ansage_warte.json');
+    if ($h === null) { return null; }
     $alt = json_decode((string) stream_get_contents($h), true);
     list($neu, $erg) = call_user_func($fn, is_array($alt) ? $alt : array());
-    rewind($h);
-    ftruncate($h, 0);
-    fwrite($h, (string) json_encode($neu));
-    fflush($h);
-    flock($h, LOCK_UN);
+    meld_fuellen($h, $neu);
     fclose($h);
-    @chmod($f, 0600);
     return $erg;
 }
 
 /**
  * Anlaesse hinlegen und den Sender starten; wartet auf nichts. $l: Eintraege fuer ansage_regel_sprechen() (schluessel, text, dringend,
- * sperre_min, nur_nach). Die Schale schliesst vor dem exec jede Deskriptor-Nummer ueber 2, sonst erbte der Sender die Sperren des Rufers.
+ * sperre_min, nur_nach). Wartet die Stoerung noch, deren Ende hier kommt, entfallen beide. Die Schale schliesst vor dem exec jede Deskriptor-Nummer ueber 2, sonst erbte der Sender die Sperren des Rufers.
  */
 function cam_ansage_legen(array $l, $jetzt = null)
 {
@@ -2193,11 +2205,11 @@ function cam_ansage_direkt($text, array $e = array(), $tts = null)
  * Der Sender: eigene Sperre, nimmt die Warteliste und spricht nach den Regeln. "aus" und "kein Ziel eingerichtet" hinterlassen keine Zeile;
  * ein gescheitertes Ziel genau eine je Aenderung (ab Werk EIN darf kein Protokoll vollaufen). Text und Token stehen nie im Protokoll.
  */
-function cam_ansage_senden($jetzt = null)
+function cam_ansage_senden($jetzt = null, $noch = 20)
 {
     $d = cam_paths()['datadir'];
     if (!is_dir($d)) { @mkdir($d, 0775, true); }
-    $fh = @fopen($d . '/ansage_senden.lock', 'c');
+    $fh = @fopen(meld_ort($d . '/ansage_senden.lock'), 'c');
     if ($fh === false || !flock($fh, LOCK_EX | LOCK_NB)) { return 'laeuft'; }
     $erg = 'nichts';
     $l = cam_ansage_warte(function ($alt) { return array(array(), $alt); });
@@ -2206,6 +2218,7 @@ function cam_ansage_senden($jetzt = null)
     foreach (is_array($l) ? $l : array() as $e) {
         if (is_array($e) && isset($e['zeit']) && $jetzt - (int) $e['zeit'] <= CAM_ANSAGE_HOECHSTALTER) { $frisch[] = $e; }
     }
+    $frisch = meld_ueberholt($frisch);
     if ($frisch) {
         $conf = cam_ansage_cfg();
         cam_ansage_token_pflegen($conf);
@@ -2219,13 +2232,28 @@ function cam_ansage_senden($jetzt = null)
             $lage = $a['r']['stand'] === 1 ? 'gesprochen' : ansage_kurz($a['r']);
             if ($a['r']['stand'] === 1 || (string) @file_get_contents($merk) !== $lage) { cam_log('Ansage: ' . ansage_regel_kurz($a)); }
             @file_put_contents($merk, $lage);
-        } elseif ($a['regel'] !== 'AUS' && $a['regel'] !== 'KEIN_ZIEL') {
+        } elseif (!in_array($a['regel'], array('AUS', 'KEIN_ZIEL', 'KEIN_TEXT'), true)) {     // KEIN_TEXT: alles war nur fuer SignalBot
             cam_log('Ansage entfaellt: ' . ansage_regel_kurz($a));
         }
     }
     flock($fh, LOCK_UN);
     fclose($fh);
+    // was waehrend des Sendens dazukam, traf auf die Sperre
+    if ($noch > 0 && cam_ansage_warte(function ($alt) { return array($alt, count($alt)); })) { cam_ansage_senden($jetzt, $noch - 1); }
     return $erg;
+}
+
+/** Der LoxBerry faehrt noch hoch: Eine fehlende Antwort beweist nichts. */
+function cam_anlauf()
+{
+    $l = gesund_laufzeit();
+    return $l >= 0 && $l < GESUND_HOCHFAHREN;
+}
+
+/** Gilt die Kamera als ausgefallen? Dieselbe Frage fuer Meldung und Healthcheck. */
+function cam_stumm(array $z)
+{
+    return !empty($z['gemeldet']) || (int) (isset($z['folge']) ? $z['folge'] : $z['fehler']) >= 3;
 }
 
 /**
@@ -2242,15 +2270,25 @@ function cam_erreichbarkeit($id = 1)
     $z = cam_betrieb($id);
     if (trim((string) $cfg['host']) === '') {
         $z['erreichbar'] = -1;
+        $z['folge'] = $z['gemeldet'] = 0;
         $z['grund'] = 'keine Adresse eingetragen';
         cam_betrieb_schreiben($z, $id);
         return $z;
     }
-    $vorher_fehler = (int) $z['fehler'];
+    $adresse = substr(md5(trim((string) $cfg['host'])), 0, 8);
+    if (isset($z['adresse']) && $z['adresse'] !== $adresse) { $z['folge'] = $z['gemeldet'] = 0; }     // eine andere Kamera an dieser Nummer
+    $z['adresse'] = $adresse;
+    $gemeldet = isset($z['gemeldet']) ? !empty($z['gemeldet']) : (int) $z['fehler'] >= 3;
+    $folge = isset($z['folge']) ? (int) $z['folge'] : (int) $z['fehler'];
+    $seit = time() - (int) strtotime((string) $z['geprueft']);
+    if (cam_anlauf() || $seit < 0 || $seit > max(600, 180 * (int) $cfg['pruef_minuten'])) { $folge = 0; }
     list($antwort, $code, $err) = cam_system('GET_MODEL', $id);
     $gut = ($antwort !== false && $code < 400 && trim((string) $antwort) !== '');
     $z['erreichbar'] = $gut ? 1 : 0;
     $z['fehler'] = $gut ? 0 : ((int) $z['fehler'] + 1);
+    $z['folge'] = $gut || cam_anlauf() ? 0 : $folge + 1;
+    $melden = !$gut && !$gemeldet && $z['folge'] >= 3;
+    $z['gemeldet'] = $melden || ($gemeldet && !$gut) ? 1 : 0;
     $z['geprueft'] = date('c');
     $z['grund'] = $gut ? '' : ($err !== '' ? $err : 'HTTP ' . (int) $code);
     $z['wechsel'] = cam_wechsel_fort(isset($z['wechsel']) ? $z['wechsel'] : array(), (int) $z['erreichbar'], time());
@@ -2262,17 +2300,21 @@ function cam_erreichbarkeit($id = 1)
     /* Genau EINMAL melden, beim dritten Fehlschlag in Folge - nicht bei jedem.
        Ein einzelner Aussetzer ist keine Meldung wert, und eine Meldung je
        Minute waere eine Belaestigung. Beim ersten Erfolg danach kommt die
-       Entwarnung, damit niemand nach einer Stoerung sucht, die vorbei ist. */
-    if (!$gut && (int) $z['fehler'] === 3) {
+       Entwarnung, damit niemand nach einer Stoerung sucht, die vorbei ist.
+       'folge' zaehlt nur Fehlschlaege, die eng genug aufeinander folgen und
+       nicht ins Hochfahren fallen; 'fehler' (an Loxone) zaehlt alle. */
+    $an = cam_ansage_anlass_an('kamera');
+    $weg = cam_meld_nachholen('kamera|' . $id, !$an ? 0 : ($melden ? 2 : $z['gemeldet']), time());
+    if ($an && ($melden || $weg !== '')) {
+        cam_ansage_legen(array(array('schluessel' => 'kamera|' . $id, 'text' => sprintf(cam_t('ANSAGEPLUGIN.SATZ_AUS'), cam_kname($id))) + ($weg === '' ? array() : array('weg' => $weg))));
+    }
+    if ($melden) {
         cam_melden(3, cam_kname($id) . ' antwortet seit drei Pruefungen nicht mehr: '
             . $z['grund']);
-        if (cam_ansage_anlass_an('kamera')) {     // 1.9.35
-            cam_ansage_legen(array(array('schluessel' => 'kamera|' . $id, 'text' => sprintf(cam_t('ANSAGEPLUGIN.SATZ_AUS'), cam_kname($id)))));
-        }
     }
-    if ($gut && (int) $vorher_fehler >= 3) {
+    if ($gut && $gemeldet) {
         cam_melden(6, cam_kname($id) . ' antwortet wieder.');
-        if (cam_ansage_anlass_an('kamera')) {     // 1.9.35: nur, wenn die Stoerung gesprochen hat
+        if ($an) {     // 1.9.35: nur, wenn die Stoerung gesprochen hat
             cam_ansage_legen(array(array('schluessel' => 'wieder|' . $id, 'text' => sprintf(cam_t('ANSAGEPLUGIN.SATZ_WIEDER'), cam_kname($id)), 'nur_nach' => 'kamera|' . $id)));
         }
     }
@@ -2293,8 +2335,28 @@ function cam_betrieb_schreiben(array $z, $id = 1)
 {
     $js = json_encode($z);
     if ($js !== false) {
-        cam_schreibe_unteilbar(cam_zustandsdatei($id), $js);
+        meld_merker_schreiben(cam_zustandsdatei($id), $js);
     }
+}
+
+/** Die Pruefung ist abgeschaltet: still vergessen, was gemeldet war. Faellt die Kamera danach aus, wird neu gemeldet. */
+function cam_betrieb_still($id)
+{
+    $z = cam_betrieb($id);
+    if (cam_stumm($z)) { cam_betrieb_schreiben(array('folge' => 0, 'gemeldet' => 0) + $z, $id); }
+}
+
+/** Fiel eine Stoerung in die Sperre und haelt sie an: die Wege, auf denen sie jetzt noch einmal zu legen ist (meld_nachholen()). */
+function cam_meld_nachholen($s, $stand, $jetzt)
+{
+    if (!function_exists('meld_nachholen')) { return ''; }
+    $d = cam_paths()['datadir'];
+    return meld_nachholen($s, $stand, $jetzt, $d, function () use ($d, $s) {
+        $c = cam_ansage_cfg();
+        $a = strtok($s, '|');
+        return array('block' => cam_meld_block($c), 'm' => cam_meld_block($c)['sperre_min'], 'a' => cam_ansage_regeln($c)['sperre_min'], 'ordner' => $d,
+            'ansage' => cam_ansage_anlass_sprache($a, $c) && ansage_hoerbar(cam_tts($c), cam_ansage_regeln($c), cam_ansage_k()));
+    });
 }
 
 /** Den Herzschlag setzen - unabhaengig davon, ob MQTT ueberhaupt an ist. */
@@ -2309,16 +2371,21 @@ function cam_herzschlag()
     $alt = cam_herzzaehler();
     $zaehler = $alt < 0 ? 0 : ($alt + 1) % 1000;
     $js = json_encode(array('herz' => $jetzt, 'zaehler' => $zaehler));
-    if ($js !== false) {
-        cam_schreibe_unteilbar(cam_herzdatei(), $js);
-    }
+    meld_merker_schreiben(cam_herzdatei(), (string) $js);
     return $jetzt;
+}
+
+/** Der Herzschlag, aus dem Ersatz, solange der Archivordner nicht beschreibbar ist; schreibt nichts. */
+function cam_herz_lesen($datei)
+{
+    $ersatz = meld_merker_ersatz($datei);
+    return cam_json_lesen(is_file($ersatz) ? $ersatz : $datei);
 }
 
 /** Wann lief der Minutentakt zuletzt? '' = noch nie. */
 function cam_herzstand()
 {
-    $d = cam_json_lesen(cam_herzdatei());
+    $d = cam_herz_lesen(cam_herzdatei());
     return isset($d['herz']) ? (string) $d['herz'] : '';
 }
 
@@ -2332,7 +2399,7 @@ function cam_herzstand()
  */
 function cam_herzzaehler()
 {
-    $d = cam_json_lesen(cam_herzdatei());
+    $d = cam_herz_lesen(cam_herzdatei());
     if (!isset($d['zaehler']) || !is_int($d['zaehler']) || $d['zaehler'] < 0 || $d['zaehler'] > 999) {
         return -1;
     }
@@ -6411,7 +6478,8 @@ function cam_gesund_lage()
             $b[] = array(4, cam_t('GESUND.ORDNER'));
         }
     }
-    $herz = cam_json_lesen($ordner . '/herzschlag.json');
+    $herz = cam_herz_lesen($ordner . '/herzschlag.json');
+    if (is_file(meld_merker_ersatz($ordner . '/herzschlag.json'))) { $b[] = array(4, cam_t('GESUND.DATEN')); }
     $ts = isset($herz['herz']) ? strtotime((string) $herz['herz']) : false;
     $alter = $ts ? max(0, time() - $ts) : -1;
     $lauf = gesund_b_alter('LAUF', $alter, 900, 300);
@@ -6425,11 +6493,11 @@ function cam_gesund_lage()
         if (trim((string) $k['host']) === '') { continue; }
         $kameras++;
         if ($k['pass'] !== '' && $k['user'] === '') { $fehlt[] = cam_t('TEXT.BENUTZER') . ' (' . cam_kname($id) . ')'; }
-        $z = cam_json_lesen($ordner . '/betrieb' . cam_sx($id) . '.json') + array('fehler' => 0);
+        $z = cam_betrieb($id, $ordner . '/betrieb' . cam_sx($id) . '.json');
         list($da, $alt) = cam_erreichbar_gealtert($z, $takt);
         if ($alt && $lauf === null && ($lb < 0 || $lb > 3 * $takt * 60)) {
             $b[] = array(4, cam_kname($id) . ': ' . cam_t('BILD.PRUEFUNG_ALT'));
-        } elseif (!$alt && $takt > 0 && $da === 0 && (int) $z['fehler'] >= 3) {
+        } elseif (!$alt && $takt > 0 && $da === 0 && cam_stumm($z)) {
             $stumm[] = cam_kname($id);
         }
     }

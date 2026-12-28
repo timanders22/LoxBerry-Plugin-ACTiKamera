@@ -1,6 +1,6 @@
 # LoxBerry-Plugin: ACTi Kamera
 
-Version 1.9.52 · LoxBerry ab 3.0 · PHP 7.4 und 8.x
+Version 1.9.53 · LoxBerry ab 3.0 · PHP 7.4 und 8.x
 
 Holt Bilder von einer **ACTi-Netzwerkkamera** (E-Serie und alle Modelle mit der
 klassischen CGI-Schnittstelle) und stellt sie Loxone bereit — **ohne dass
@@ -12,6 +12,20 @@ in jedem Backup und jeder Kopie, die man weitergibt. Mit diesem Plugin ruft Loxo
 nur noch `cam.php?foto=1&token=…` auf; die Zugangsdaten bleiben auf dem LoxBerry.
 
 Kompatibel mit LoxBerry 3.x und **LoxBerry 4** (reines PHP, PHP 7.4 und 8.x).
+
+## Neu in 1.9.53
+
+- **Überholte Ausfallmeldung wird zurückgezogen:** Kam eine Kamera zurück, während die Meldung „antwortet nicht mehr“ noch auf den Versand wartete, ging nur diese Meldung an SignalBot hinaus und die Entwarnung fehlte. Jetzt entfallen in diesem Fall beide, auch bei der Ansage.
+- Fällt ein Ereignis an, während gerade eine Ansage oder Meldung hinausgeht, folgt es jetzt unmittelbar danach. Bisher blieb es liegen, bis das nächste Ereignis kam, und verfiel nach zehn Minuten.
+- **Kein Fehlalarm nach dem Einschalten:** In den ersten zehn Minuten nach dem Start des LoxBerry zählt eine fehlende Antwort nicht als Ausfall, und Fehlversuche von vor einer Pause werden nicht mitgezählt. Gemeldet wird erst nach drei Prüfungen in Folge danach. Bisher konnte nach einem Stromausfall schon eine einzige misslungene Prüfung die Meldung auslösen.
+- Wird die Adresse einer Kamera entfernt oder geändert, während sie als ausgefallen gilt, kommt später keine Entwarnung mehr dafür; antwortet die neue Adresse nicht, kommt eine neue Meldung. Der Healthcheck urteilt nach derselben Regel.
+- **Prüfung ausgeschaltet und wieder eingeschaltet:** Mit dem Takt 0 vergisst das Plugin, welche Kamera es als ausgefallen gemeldet hat. Antwortet sie nach dem Wiedereinschalten nicht, kommt eine neue Meldung; antwortet sie, kommt keine Entwarnung. Bisher war es umgekehrt.
+- **Dieselbe Meldung nicht mehr bei jeder Prüfung:** War der Archivordner voll oder nur lesbar, kam die Ausfallmeldung bei jeder Prüfung und die Entwarnung jede Minute wieder. Jetzt kommen beide einmal.
+- **Ansagen und SignalBot:** Tritt dieselbe Störung nach einer Entwarnung bald wieder ein und hält an, kommt die zweite Meldung, sobald die eingestellte Sperre („Dieselbe Meldung frühestens wieder nach“) vorbei ist; bisher blieb sie aus. Wer die Ansage ausschaltet, während eine Meldung noch auf das Ende der Sperre wartet, bekommt sie über SignalBot, sofern das eingeschaltet ist.
+- **Healthcheck bei vollem Archivordner:** Er meldete „Letzter Lauf im Hintergrund vor 60 min“, obwohl der Lauf jede Minute durchging. Jetzt nennt er den Archivordner als Grund, und eine Kamera ohne Antwort steht weiter daneben.
+- **SignalBot ohne Broker:** Ist der MQTT-Broker gerade nicht erreichbar, holt das Plugin die Meldung nach, sobald er wieder da ist, auch die Entwarnung. Bisher ging sie verloren.
+- **Kamera auf einem anderen Platz:** Steht eine Kamera nach dem Speichern unter einer anderen Nummer, geht ihr Zustand mit: Ein schon gemeldeter Ausfall wird nicht noch einmal gemeldet.
+- **LoxBerry-Benachrichtigung geht nicht mehr verloren:** Nimmt der Webserver des LoxBerry sie gerade nicht an, etwa kurz nach einem Stromausfall, versucht es das Plugin später erneut. Sie zählt im LoxBerry jetzt als Meldung dieses Plugins; bisher zählte sie als Meldung des Systems. Danach richtet sich, ob der LoxBerry dazu eine E-Mail schickt.
 
 ## Neu in 1.9.52
 
