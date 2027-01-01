@@ -86,7 +86,7 @@ if ($ac_kam < 1) {
 $ac_anlass = 'bewegung';
 if (isset($_GET['a'])) {
     $ac_roh = ac_get('a');
-    if (!preg_match('/^[a-z0-9]{1,20}$/i', $ac_roh)) {
+    if (!preg_match('/^[a-z0-9]{1,20}\z/i', $ac_roh)) {
         /* Der abgewiesene Wert kommt von aussen und gehoert nicht ungeprueft
            in eine Datei - die Laenge sagt genug, um den Fehler zu finden. */
         cam_log('e.php: abgewiesen, Anlass unzulaessig, ' . strlen($ac_roh)

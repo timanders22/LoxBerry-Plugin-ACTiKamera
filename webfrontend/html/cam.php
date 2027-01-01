@@ -118,7 +118,7 @@ foreach (array('foto', 'clip', 'timelapse', 'cleanup', 'ptest', 'diag', 'sys', '
 $ac_kam = 1;
 if (isset($_GET['kamera'])) {
     $ac_roh = ac_get('kamera');
-    if (!preg_match('/^[0-9]{1,2}$/', $ac_roh)
+    if (!preg_match('/^[0-9]{1,2}\z/', $ac_roh)
         || (int) $ac_roh < 1 || (int) $ac_roh > CAM_MAX
         || !in_array((int) $ac_roh, cam_kameras(), true)) {
         ac_weg('abgewiesen, unbekannte Kamera, ' . strlen($ac_roh) . ' Zeichen');
@@ -133,6 +133,24 @@ if (isset($_GET['kamera'])) {
 $anlass = preg_replace('/[^a-z0-9]/i', '', ac_get('anlass', 'manuell'));
 if ($anlass === '') {
     $anlass = 'manuell';
+}
+if (strlen($anlass) > 200 && (isset($_GET['foto']) || isset($_GET['clip']))) {     // der Anlass steht im Dateinamen
+    ac_weg('abgewiesen, Anlass zu lang (' . strlen($anlass) . ' Zeichen)');
+    header('HTTP/1.1 400 Bad Request');
+    header('Content-Type: text/plain; charset=utf-8');
+    echo "ACTI;OK=0;ERR=ANLASS\n";
+    exit;
+}
+
+function ac_ausliefern($f, $typ, $cache)
+{
+    if (!cam_datei_ausliefern($f, $typ, $cache)) {
+        ac_weg('Archivabruf: diese Aufnahme gibt es nicht');
+        header('HTTP/1.1 404 Not Found');
+        header('Content-Type: text/plain; charset=utf-8');
+        echo "Diese Aufnahme gibt es nicht.\n";
+    }
+    exit;
 }
 
 /* Eine gespeicherte Aufnahme oder das letzte Bild ausliefern.
@@ -182,11 +200,7 @@ if (isset($_GET['bild']) || isset($_GET['serie']) || isset($_GET['zeitraffer'])
             $ac_f = cam_letztesbild_web($ac_kam);
         }
         if (is_file($ac_f)) {
-            header('Content-Type: image/jpeg');
-            header('Content-Length: ' . filesize($ac_f));
-            header('Cache-Control: no-store');
-            readfile($ac_f);
-            exit;
+            ac_ausliefern($ac_f, 'image/jpeg', 'no-store');
         }
         ac_weg('Letztes Bild abgerufen, es gibt noch keines (Kamera ' . $ac_kam . ')');
         header('HTTP/1.1 404 Not Found');
@@ -207,11 +221,7 @@ if (isset($_GET['bild']) || isset($_GET['serie']) || isset($_GET['zeitraffer'])
             echo "Noch kein Zeitraffer-Video vorhanden.\n";
             exit;
         }
-        header('Content-Type: video/mp4');
-        header('Content-Length: ' . filesize($ac_v));
-        header('Cache-Control: private');
-        readfile($ac_v);
-        exit;
+        ac_ausliefern($ac_v, 'video/mp4', 'private');
     }
     if (isset($_GET['serie'])) {
         $ac_d = cam_archivdatei('serie', ac_get('serie'),
@@ -221,19 +231,8 @@ if (isset($_GET['bild']) || isset($_GET['serie']) || isset($_GET['zeitraffer'])
     } else {
         $ac_d = cam_archivdatei('bild', ac_get('bild'), 0, $ac_kam);
     }
-    if ($ac_d === '') {
-        ac_weg('Archivabruf: diese Aufnahme gibt es nicht');
-        header('HTTP/1.1 404 Not Found');
-        header('Content-Type: text/plain; charset=utf-8');
-        echo "Diese Aufnahme gibt es nicht.\n";
-        exit;
-    }
-    header('Content-Type: image/jpeg');
-    header('Content-Length: ' . filesize($ac_d));
     // Eine Archivdatei aendert sich nicht mehr - der Browser darf sie behalten.
-    header('Cache-Control: private, max-age=86400');
-    readfile($ac_d);
-    exit;
+    ac_ausliefern($ac_d, 'image/jpeg', 'private, max-age=86400');
 }
 
 /* sys und diag: dieselbe Ausgabe wie der Reiter Test (index.php?ansicht=...,

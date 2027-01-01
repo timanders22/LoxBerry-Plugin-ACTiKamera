@@ -80,6 +80,20 @@ function cam_lbhome()
 
 /** Wie viele Kameras das Plugin fuehren kann. */
 define('CAM_MAX', 4);
+define('CAM_ZEITRAFFER_VERSUCHE', 6);
+
+/** Sekunden auf einer Uhr, die beim Stellen der Systemzeit nicht springt: fuer jede Frist innerhalb eines Laufs. */
+function cam_uhr()
+{
+    return hrtime(true) / 1e9;
+}
+
+/** PHP fuer abgekoppelte Laeufe. Unter php-fpm oder mod_php nennt PHP_BINARY nicht das Kommandozeilenprogramm. */
+function cam_php_cli()
+{
+    $b = defined('PHP_BINARY') ? (string) PHP_BINARY : '';
+    return $b !== '' && is_executable($b) && preg_match('/^php[0-9.]*(\.exe)?\z/i', basename($b)) === 1 ? $b : 'php';
+}
 
 /**
  * Die Schluessel, die es JE KAMERA gibt, mit ihren Vorgabewerten.
@@ -133,6 +147,14 @@ function cam_kameras()
         }
     }
     return $ids;
+}
+
+/** Ist fuer die Kamera eine Adresse eingetragen, von der ein Bild kommen kann? */
+function cam_hat_quelle($id, array $felder = array('host', 'snapurl'))
+{
+    $k = cam_kcfg($id);
+    foreach ($felder as $f) { if (trim((string) $k[$f]) !== '') { return true; } }
+    return false;
 }
 
 /**
@@ -215,6 +237,37 @@ function cam_letztesbild_web($id)
     return $p['web'] . '/letztesbild' . cam_sx($id) . '.jpg';
 }
 
+/** Anschluss des Webservers fuer http. Ueber https traegt SERVER_PORT den falschen. */
+function cam_webport()
+{
+    $w = cam_paths()['lbhome'];
+    $d = $w !== '' ? json_decode((string) @file_get_contents($w . '/config/system/general.json'), true) : null;
+    $n = isset($d['Webserver']['Port']) ? (int) $d['Webserver']['Port'] : 0;
+    if ($n < 1 && !cam_ueber_https() && isset($_SERVER['SERVER_PORT'])) { $n = (int) $_SERVER['SERVER_PORT']; }
+    return $n > 0 && $n < 65536 ? $n : 80;
+}
+
+function cam_ueber_https()
+{
+    return !empty($_SERVER['HTTPS']) && strtolower((string) $_SERVER['HTTPS']) !== 'off';
+}
+
+/** Name des LoxBerry in http-Adressen: wie im Browser eingegeben; ohne Webserver (MQTT, Minutentakt) die eigene IP-Adresse. */
+function cam_host()
+{
+    $h = isset($_SERVER['HTTP_HOST']) && is_string($_SERVER['HTTP_HOST']) ? preg_replace('/[^A-Za-z0-9.:\[\]\-]/', '', $_SERVER['HTTP_HOST']) : '';
+    if ($h !== '' && !cam_ueber_https()) { return $h; }
+    if ($h !== '') {
+        $h = preg_replace('/:\d+\z/', '', $h);
+    } else {
+        $s = @stream_socket_client('udp://192.0.2.1:9', $nr, $text, 1);     // verbindet nur, sendet nichts
+        $h = $s ? preg_replace('/:\d+\z/', '', (string) stream_socket_get_name($s, false)) : '';
+        if ($s) { fclose($s); }
+        if ($h === '' || strpos($h, '127.') === 0 || $h === '0.0.0.0') { $h = 'loxberry'; }
+    }
+    return cam_webport() === 80 ? $h : $h . ':' . cam_webport();
+}
+
 /**
  * Die feste Adresse des letzten Bildes - EINE Quelle fuer Oberflaeche,
  * Webhook und Anleitung.
@@ -229,7 +282,7 @@ function cam_bildurl($id = 1, $host = null)
         return '';
     }
     if ($host === null) {
-        $host = isset($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : 'loxberry';
+        $host = cam_host();
     }
     /* Der Ordnername kommt aus cam_paths() (A8, seit 1.9.32) - eine Stelle
        fuer Pfade und Adressen. Bis 1.9.31 stand hier LBPPLUGINDIR oder der
@@ -414,7 +467,7 @@ function cam_upgrade_laeuft()
         return false;
     }
     $roh = trim((string) $roh);
-    if (!preg_match('/^[0-9]{1,12}$/', $roh)) {
+    if (!preg_match('/^[0-9]{1,12}\z/', $roh)) {
         return false;
     }
     $alter = time() - (int) $roh;
@@ -661,7 +714,7 @@ function cam_regel($schluessel)
     if (isset($r[$s])) {
         return $r[$s];
     }
-    if (preg_match('/^(.*?)([2-9][0-9]*)$/', $s, $m)) {
+    if (preg_match('/^(.*?)([2-9][0-9]*)\z/', $s, $m)) {
         $kf = cam_kamerafelder();
         $nr = (int) $m[2];
         if (isset($kf[$m[1]]) && isset($r[$m[1]]) && $nr >= 2 && $nr <= CAM_MAX) {
@@ -879,8 +932,7 @@ function cam_config($erzeugen = true)
                    kann Zugangsdaten tragen. */
                 $ac_rest = ($ac_roh === false) ? '' : preg_replace('/\s+/', '', (string) $ac_roh);
                 if ($ac_rest !== '' && $ac_rest !== '{}' && $ac_rest !== '[]') {
-                    @copy($p['config'], $p['config'] . '.kaputt');
-                    @chmod($p['config'] . '.kaputt', 0600);
+                    cam_kaputt_aufheben();
                 }
                 @copy($p['backup'], $p['config']);
                 @chmod($p['config'], 0600);
@@ -908,7 +960,149 @@ function cam_config($erzeugen = true)
         $cfg['notify'] = array();
     }
     $cfg['notify'] += array('push' => 1, 'push_minutes' => 2);
+    return cam_wirksam($cfg);
+}
+
+/**
+ * Zahlen und Schalter, wie der Betrieb sie verwendet. Was in cam.json nicht passt, bleibt dort stehen und wird gemeldet
+ * (cam_lade_beanstandungen()). Nach oben offen bleiben Aufbewahrung, Abstaende und Kanal: eine Grenze loeschte sonst Aufnahmen.
+ */
+function cam_wirksam(array $cfg)
+{
+    static $regeln = null;
+    if ($regeln === null) {
+        $regeln = array();
+        foreach (cam_alle_vorgaben() as $k => $v) {
+            $r = cam_regel($k);
+            if ($r !== null && ($r['art'] === 'zahl' || $r['art'] === 'komma')) { $regeln[$k] = array(rtrim($k, '234'), $r['min'], $r['max'], $v); }
+        }
+    }
+    foreach ($regeln as $k => $x) {
+        list($feld, $min, $max, $vorgabe) = $x;
+        $w = $cfg[$k];
+        if ((is_int($w) && $w >= $min && $w <= $max) || cam_wert_pruefen($k, $w) === '') { continue; }
+        if (is_array($w)) {
+            $w = strpos($feld, 'keep_') === 0 ? 0 : $vorgabe;
+        } elseif ($min === 0 && $max === 1) {
+            $w = $feld === 'endpunkt_ein' ? ((int) $w === 1 ? 1 : 0) : (empty($w) ? 0 : 1);
+        } elseif ($feld === 'rtsp_stream') {
+            $w = (int) $w === 1 ? 1 : 2;
+        } elseif ($feld === 'timeout') {
+            $w = (int) $w > 0 ? max($min, min($max, (int) $w)) : 8;
+        } elseif ($feld === 'stream_fps') {
+            $w = (float) $w >= $min ? min((float) $max, (float) $w) : 2.0;
+        } elseif (in_array($feld, array('channel', 'keep_days', 'keep_max', 'keep_mb', 'pruef_minuten', 'mindestpause'), true)) {
+            $w = max($min, (int) $w);
+        } else {
+            $w = max($min, min($max, (int) $w));
+        }
+        $cfg[$k] = $w;
+    }
     return $cfg;
+}
+
+/* ---------------- Lade-Beanstandungen (Regeln/05, Sicherungsmodul) ----------------
+ * Was im Betrieb nicht so gilt, wie es in cam.json steht, wird gemeldet (Reiter Test, gelber Kasten, einmal im
+ * Protokoll) und nie in die Datei zurueckgeschrieben. */
+
+/** Die rohen Werte von cam.json, null = keine lesbare Datei. Schreibt nichts. */
+function cam_lade_roh()
+{
+    $f = cam_paths()['config'];
+    clearstatcache(true, $f);
+    $d = is_file($f) ? json_decode((string) @file_get_contents($f), true) : null;
+    return is_array($d) ? $d : null;
+}
+
+function cam_lade_b($maskiert = true)
+{
+    $b = cam_sicherung_beschreibung();
+    $b['geheim'] = array_map(function ($n) { return 'tts.' . $n; }, ansage_geheim());
+    foreach (array('stream_token', 'ai_url', 'webhook1', 'webhook2') as $f) { $b['geheim'][] = $f; }
+    for ($i = 1; $i <= CAM_MAX; $i++) {     // in den Adressen der Kamera stehen Benutzer und Kennwort
+        foreach (array('pass', 'ausloeser_token', 'host', 'snapurl', 'snapcmd', 'mjpeg_url', 'rtsp_url') as $f) { $b['geheim'][] = $f . cam_sx($i); }
+    }
+    $d = cam_lade_roh();
+    if (isset($d['tts']) && !is_array($d['tts'])) { $b['geheim'][] = 'tts'; }
+    if (!$maskiert) { $b['e'] = function ($s) { return (string) $s; }; }
+    $pruefen = $b['pruefen'];
+    $b['pruefen'] = function ($k, $w) use ($pruefen) {     // ein Praefix im gemeinsamen Bereich hat seine eigene Zeile im Reiter Test
+        return $k === 'mqtt_topic' && is_string($w) && hb_bereich($w) !== '' ? '' : $pruefen($k, $w);
+    };
+    return $b;
+}
+
+/** Der Stand, wie er im Betrieb gilt. */
+function cam_lade_verwendet()
+{
+    $c = cam_config(false);
+    $c['tts'] = cam_tts($c);
+    $c['ansage_regeln'] = cam_ansage_regeln($c);
+    $c['meldung'] = cam_meld_block($c);
+    list($c['schaubild']) = schaubild_block($c['schaubild']);
+    return $c;
+}
+
+function cam_lade_beanstandungen($maskiert = true)
+{
+    $d = cam_lade_roh();
+    return $d === null ? array() : sicherung_lade_beanstandungen(cam_lade_b($maskiert), $d, cam_lade_verwendet());
+}
+
+/** Vor dem Schreiben: jedes beanstandete Feld, das $cfg nicht geaendert hat, bekommt seinen Dateiwert zurueck. */
+function cam_lade_behalten(array $cfg)
+{
+    $d = cam_lade_roh();
+    if ($d === null) { return $cfg; }
+    $v = cam_lade_verwendet();
+    list($cfg) = sicherung_lade_behalten($cfg, $d, $v, sicherung_lade_beanstandungen(cam_lade_b(false), $d, $v));
+    return $cfg;
+}
+
+/** Knopf "Angezeigte Werte uebernehmen": array(neuer Stand, uebernommene Felder, Felder, in denen der gespeicherte Wert schon gilt). */
+function cam_lade_uebernehmen(array $d)
+{
+    $v = cam_lade_verwendet();
+    $l = sicherung_lade_beanstandungen(cam_lade_b(false), $d, $v);
+    $gleich = array_filter($l, function ($x) use ($d, $v) {
+        return is_array($x['pfad']) && sicherung_lade_gleich_tief(sicherung_pfad_holen($d, $x['pfad'])[1], sicherung_pfad_holen($v, $x['pfad'])[1]);
+    });
+    list($neu, $namen) = sicherung_lade_uebernehmen_stand($d, $v, array_diff_key($l, $gleich));
+    return array($neu, $namen, array_values(array_column($gleich, 'feld')));
+}
+
+/** Einmal je Aenderung ins Protokoll (nur Namen und Gruende, nie Werte). */
+function cam_lade_melden(array $beanst)
+{
+    $p = cam_paths();
+    $f = $p['datadir'] . '/lade_beanstandungen.merk';
+    $t = $p['tmp'] . '/lade_beanstandungen.merk';
+    if (is_dir($f) || !is_writable(is_file($f) ? $f : $p['datadir'])) { $f = $t; }
+    $melden = sicherung_lade_melden_faellig($beanst, $f);
+    clearstatcache(true, $f);
+    if ($melden && $f !== $t && (!is_file($f) || (int) @filesize($f) === 0)) {     // Datentraeger voll
+        if (!is_dir($p['tmp'])) { @mkdir($p['tmp'], 0775, true); }
+        $melden = sicherung_lade_melden_faellig($beanst, $t);
+    }
+    if ($melden) { cam_log(sicherung_lade_protokollzeile($beanst)); }
+}
+
+/** Steht in cam.json etwas, das kein lesbares JSON-Objekt ist? */
+function cam_config_kaputt()
+{
+    $f = cam_paths()['config'];
+    clearstatcache(true, $f);
+    $roh = is_file($f) ? trim((string) @file_get_contents($f)) : '';
+    return $roh !== '' && !is_array(json_decode($roh, true));
+}
+
+/** Den verdraengten Stand daneben aufheben (0600, er kann Zugangsdaten tragen); eine fruehere Kopie bleibt. */
+function cam_kaputt_aufheben()
+{
+    $f = cam_paths()['config'];
+    $ziel = $f . '.kaputt';
+    if (is_file($ziel)) { $ziel .= '.' . date('YmdHis'); }
+    return cam_datei_schreiben($ziel, (string) @file_get_contents($f), 0600);
 }
 
 /** Wo die Selbstheilung festhaelt, dass sie geheilt hat (Datenordner). */
@@ -1002,9 +1196,11 @@ function cam_datei_schreiben($pfad, $inhalt, $rechte = null)
 /* $quittieren = false (seit 1.9.41) nur fuer cam_config_vervollstaendigen():
    das Nachtragen fehlender Vorgaben ist kein ausdrueckliches Speichern und
    darf den Merker der Selbstheilung nicht quittieren. */
-function cam_config_save(array $cfg, $quittieren = true)
+function cam_config_save(array $cfg, $quittieren = true, $behalten = true)
 {
     $p = cam_paths();
+    if (cam_config_kaputt() && !cam_kaputt_aufheben()) { return false; }
+    if ($behalten) { $cfg = cam_lade_behalten($cfg); }
     if (!is_dir(dirname($p['config']))) {
         @mkdir(dirname($p['config']), 0775, true);
     }
@@ -1331,7 +1527,7 @@ function cam_ausloeser_kamera($mitgegeben)
 function cam_ausloeser_adresse($id, $host = '')
 {
     if ($host === '') {
-        $host = isset($_SERVER['HTTP_HOST']) ? (string) $_SERVER['HTTP_HOST'] : (gethostname() ?: 'loxberry');
+        $host = cam_host();
     }
     // Seit 1.9.32 (A8): der Ordnername aus cam_paths() - eine Stelle fuer Pfade und Adressen.
     $ordner = cam_paths()['ordner'];
@@ -1382,12 +1578,11 @@ function cam_pause_rest($id)
         return 0;
     }
     $letzte = (int) @file_get_contents($f);
-    /* min($sek, ...): ein Raspberry Pi hat keine Echtzeituhr. Springt die
-       Uhr beim ersten NTP-Abgleich zurueck, liegt der Merker in der
-       Zukunft - bis 1.9.16 sperrte der Ausloeser dann so lange, wie der
-       Sprung gross war (gemessen: 7230 s bei 30 s Mindestpause). Jetzt
-       kostet ein Uhrensprung hoechstens eine Mindestpause. */
-    $rest = min($sek, $sek - (time() - $letzte));
+    if ($letzte > time() + 5) {     // Uhr zurueckgestellt: verwerfen, sonst sperrte er, sobald die alte Uhrzeit wieder erreicht ist
+        @unlink($f);
+        return 0;
+    }
+    $rest = $sek - abs(time() - $letzte);
     return $rest > 0 ? $rest : 0;
 }
 
@@ -1433,7 +1628,7 @@ function cam_pause_nehmen($id)
         return cam_pause_rest($id);
     }
     $letzte = (int) trim((string) fread($fh, 32));
-    $rest = min($sek, $sek - (time() - $letzte));
+    $rest = $letzte > time() + 5 ? 0 : $sek - abs(time() - $letzte);
     if ($rest > 0) {
         @flock($fh, LOCK_UN);
         fclose($fh);
@@ -1497,6 +1692,7 @@ function cam_log($msg)
             $msg = str_replace($ac_w, '********', $msg);
         }
     }
+    $msg = (string) preg_replace('/[\x00-\x1F\x7F]+/', ' ', (string) $msg);
     /* Kuerzen und Anhaengen unteilbar (E5, seit 1.9.32; Bauform Docker D14):
        bis 1.9.31 las ein Schreiber die Datei, schnitt sie auf 200 Zeilen und
        schrieb sie mit file_put_contents zurueck - schrieb ein zweiter (Takt,
@@ -1538,7 +1734,16 @@ function cam_geheimnisse()
     }
     $ac_geheim[] = (string) $cfg['aktionstoken'];
     $ac_geheim[] = (string) $cfg['stream_token'];
-    return $ac_geheim;
+    /* Kennwoerter, die nur in einer vollstaendigen Adresse stehen */
+    for ($ac_i = 1; $ac_i <= CAM_MAX; $ac_i++) {
+        foreach (array('snapurl', 'snapcmd', 'mjpeg_url', 'rtsp_url') as $ac_f) {
+            $ac_u = isset($cfg[$ac_f . cam_sx($ac_i)]) ? (string) $cfg[$ac_f . cam_sx($ac_i)] : '';
+            if (preg_match('#//[^/@:\s]*:([^/@\s]+)@#', $ac_u, $ac_m) === 1) { $ac_geheim[] = $ac_m[1]; $ac_geheim[] = rawurldecode($ac_m[1]); }
+            preg_match_all('/(?:^|[?&])(?:PWD|PASS|PASSWD|PASSWORD)=([^&\s]+)/i', $ac_u, $ac_m);
+            foreach ($ac_m[1] as $ac_w) { $ac_geheim[] = $ac_w; $ac_geheim[] = rawurldecode($ac_w); }
+        }
+    }
+    return array_values(array_unique($ac_geheim));
 }
 
 /* ==================================================================
@@ -1561,7 +1766,7 @@ function cam_geheim_tilgen($text)
     $text = (string) $text;
     foreach (cam_geheimnisse() as $ac_w) {
         if (strlen($ac_w) >= 4) {
-            $text = str_replace(array($ac_w, htmlspecialchars($ac_w, ENT_QUOTES, 'UTF-8')), '********', $text);
+            $text = str_replace(array($ac_w, htmlspecialchars($ac_w, ENT_QUOTES, 'UTF-8'), rawurlencode($ac_w)), '********', $text);
         }
     }
     return $text;
@@ -1989,14 +2194,14 @@ function cam_ansage_eingaben($setzen = null)
 {
     $f = cam_paths()['datadir'] . '/ansage_eingaben.json';
     if (is_array($setzen)) {
-        if (!is_dir(dirname($f))) { @mkdir(dirname($f), 0775, true); }
-        @file_put_contents($f, (string) json_encode($setzen));
-        @chmod($f, 0600);
+        cam_datei_schreiben($f, (string) json_encode(array('zeit' => time(), 'felder' => $setzen)), 0600);
         return $setzen;
     }
-    $d = is_file($f) ? json_decode((string) @file_get_contents($f), true) : null;
-    if (is_array($d) && $d) { @file_put_contents($f, '{}'); return $d; }
-    return array();
+    clearstatcache(true, $f);
+    if (!is_file($f)) { return array(); }
+    $d = json_decode((string) @file_get_contents($f), true);
+    @unlink($f);
+    return is_array($d) && isset($d['zeit'], $d['felder']) && is_array($d['felder']) && abs(time() - (int) $d['zeit']) <= 120 ? $d['felder'] : array();
 }
 
 /** Das Formular lesen und speichern: array(gelungen, Fehlertexte, Hinweise). */
@@ -2017,7 +2222,7 @@ function cam_ansage_post(array $post)
         $e = array('_bean' => array_values($b));
         foreach ($post as $n => $w) {
             if (strncmp((string) $n, 'tts_', 4) === 0 || strncmp((string) $n, 'ansage_', 7) === 0 || strncmp((string) $n, 'meld_', 5) === 0) {
-                if ((string) $n !== 'tts_alexa_token' && (string) $n !== 'tts_google_token') { $e[$n] = $w; }
+                if (strpos((string) $n, 'token') === false) { $e[$n] = $w; }
             }
         }
         cam_ansage_eingaben($e);
@@ -2125,7 +2330,7 @@ function cam_ansage_legen(array $l, $jetzt = null)
         foreach ($l as $e) { $alt[] = $e + array('zeit' => $jetzt); }
         return array(array_slice($alt, -50), null);
     });
-    $php = (defined('PHP_BINARY') && PHP_BINARY !== '' && is_executable(PHP_BINARY) && stripos(basename(PHP_BINARY), 'php') === 0 && stripos(basename(PHP_BINARY), 'fpm') === false) ? PHP_BINARY : 'php';
+    $php = cam_php_cli();
     $befehl = 'for f in /proc/$$/fd/*; do n=${f##*/}; [ "$n" -gt 2 ] 2>/dev/null && eval "exec $n>&-"; done; '
             . 'exec ' . escapeshellarg($php) . ' -r ' . escapeshellarg('chdir(dirname($argv[1])); $_SERVER["SCRIPT_FILENAME"] = $_SERVER["PHP_SELF"] = $argv[1]; require $argv[1]; cam_ansage_senden();') . ' -- ' . escapeshellarg(__FILE__);
     $aus = array();
@@ -2216,7 +2421,7 @@ function cam_ansage_senden($jetzt = null, $noch = 20)
     $jetzt = $jetzt === null ? time() : (int) $jetzt;
     $frisch = array();
     foreach (is_array($l) ? $l : array() as $e) {
-        if (is_array($e) && isset($e['zeit']) && $jetzt - (int) $e['zeit'] <= CAM_ANSAGE_HOECHSTALTER) { $frisch[] = $e; }
+        if (is_array($e) && isset($e['zeit']) && abs($jetzt - (int) $e['zeit']) <= CAM_ANSAGE_HOECHSTALTER) { $frisch[] = $e; }
     }
     $frisch = meld_ueberholt($frisch);
     if ($frisch) {
@@ -2696,7 +2901,7 @@ function cam_rtsp_zeigbar($s)
  */
 function cam_rtsp_pruefen($id = 1)
 {
-    $t0 = microtime(true);
+    $t0 = cam_uhr();
     $aus = array('kamera' => (int) $id, 'zeit' => date('c'), 'stand' => -1,
                  'grund' => '', 'dauer_ms' => 0, 'adresse' => '');
     $ff = cam_ffmpeg();
@@ -2753,7 +2958,7 @@ function cam_rtsp_pruefen($id = 1)
             $rc = (int) $st['exitcode'];
             break;
         }
-        if (microtime(true) >= $ende) {
+        if (cam_uhr() >= $ende) {
             $zeit_um = true;
             proc_terminate($pr, 15);
             usleep(300000);
@@ -2773,7 +2978,7 @@ function cam_rtsp_pruefen($id = 1)
     $rc_zu = proc_close($pr);
     if ($rc === null) { $rc = $rc_zu; }
     @unlink($datei);
-    $aus['dauer_ms'] = (int) round((microtime(true) - $t0) * 1000);
+    $aus['dauer_ms'] = (int) round((cam_uhr() - $t0) * 1000);
     if ($zeit_um) {
         $aus['stand'] = 0;
         $ac_m = cam_rtsp_meldung($fehler, $datei);
@@ -3065,6 +3270,38 @@ function cam_digest_selbsttest()
  * "auto" steht - mehrere Kombinationen durch und merkt sich die erfolgreiche.
  * Rueckgabe: array(JPEG|false, Beschreibung des Wegs, Fehlertext)
  */
+function cam_abruf_fehler($body, $code, $err)
+{
+    $t = $err !== '' ? (string) $err : ($body === false || $body === '' ? 'keine Antwort (HTTP ' . $code . ')' : strip_tags(substr((string) $body, 0, 4000)));
+    $t = trim(substr(trim((string) preg_replace('/[\x00-\x20\x7f]+/', ' ', cam_geheim_tilgen(cam_maske($t)))), 0, 120));
+    return preg_match('//u', $t) === 1 ? $t : (string) preg_replace('/[\x80-\xff]+/', '?', $t);
+}
+
+/** Der zuletzt erfolgreiche Abrufweg. Er gilt nur, solange die Angaben zur Kamera dieselben sind. */
+function cam_weg_datei($id) { return cam_paths()['tmp'] . '/weg' . cam_sx($id) . '.txt'; }
+
+function cam_weg_kennung($id)
+{
+    $c = cam_kcfg($id);
+    $t = array();
+    foreach (array('host', 'channel', 'auth', 'resolution', 'snapcmd', 'user') as $f) { $t[] = isset($c[$f]) ? (string) $c[$f] : ''; }
+    return substr(sha1(implode("\n", $t)), 0, 12);
+}
+
+function cam_weg_lesen($id)
+{
+    $f = cam_weg_datei($id);
+    $t = is_file($f) ? explode('|', trim((string) @file_get_contents($f)), 3) : array();
+    return count($t) === 3 && $t[0] === cam_weg_kennung($id) ? array($t[2], $t[1]) : null;
+}
+
+function cam_weg_merken($id, $befehl, $verf)
+{
+    $f = cam_weg_datei($id);
+    if (!is_dir(dirname($f))) { @mkdir(dirname($f), 0775, true); }
+    @file_put_contents($f, cam_weg_kennung($id) . '|' . $verf . '|' . $befehl, LOCK_EX);
+}
+
 function cam_fetch_jpeg($id = 1)
 {
     $cfg = cam_kcfg($id);
@@ -3088,15 +3325,7 @@ function cam_fetch_jpeg($id = 1)
     $verfahren = $cfg['auth'] === 'auto' ? array('url', 'basic', 'digest') : array($cfg['auth']);
 
     // Zuletzt erfolgreicher Weg zuerst
-    $merker = $p['tmp'] . '/weg' . cam_sx($id) . '.txt';
-    $wege = array();
-    if (is_file($merker)) {
-        $letzter = trim((string) @file_get_contents($merker));
-        $teile = explode('|', $letzter, 2);
-        if (count($teile) === 2) {
-            $wege[] = array($teile[0], $teile[1]);
-        }
-    }
+    $wege = array_filter(array(cam_weg_lesen($id)));
     foreach ($verfahren as $v) {
         foreach ($befehle as $b) {
             $wege[] = array($b, $v);
@@ -3111,9 +3340,7 @@ function cam_fetch_jpeg($id = 1)
         if ($body !== false && substr((string) $body, 0, 2) === "\xff\xd8") {
             return array($body, 'vollstaendige URL', '');
         }
-        $letzterFehler = $err !== '' ? $err
-            : ($body === false || $body === '' ? ('keine Antwort (HTTP ' . $code . ')')
-               : trim(substr(strip_tags((string) $body), 0, 120)));
+        $letzterFehler = cam_abruf_fehler($body, $code, $err);
         if ($code === 401 || stripos((string) $letzterFehler, 'not authorized') !== false) {
             return array(false, '', 'Die hinterlegte vollstaendige URL wird abgewiesen (HTTP ' . $code . '): ' . $letzterFehler);
         }
@@ -3132,9 +3359,9 @@ function cam_fetch_jpeg($id = 1)
      * Die volle Suche gehoert in die Diagnose, nicht in den Klingelweg. Wer
      * sie braucht, drueckt im Reiter Test auf "Diagnose".
      */
-    $ac_frist = microtime(true) + max(5, min(120, 3 * (int) $cfg['timeout']));
+    $ac_frist = cam_uhr() + max(5, min(120, 3 * (int) $cfg['timeout']));
     foreach ($wege as $w) {
-        if (microtime(true) > $ac_frist) {
+        if (cam_uhr() > $ac_frist) {
             $letzterFehler = $letzterFehler !== ''
                 ? $letzterFehler . ' (Suche nach ' . (int) (3 * (int) $cfg['timeout'])
                   . ' s abgebrochen)'
@@ -3146,15 +3373,10 @@ function cam_fetch_jpeg($id = 1)
         $url = cam_url($befehl, $verf === 'url', $id);
         list($body, $code, $err) = cam_http($url, (int) $cfg['timeout'], $verf === 'url' ? '' : $verf, $id);
         if ($body !== false && $body !== '' && substr((string) $body, 0, 2) === "\xff\xd8") {
-            if (!is_dir($p['tmp'])) {
-                @mkdir($p['tmp'], 0775, true);
-            }
-            @file_put_contents($merker, $befehl . '|' . $verf);
+            cam_weg_merken($id, $befehl, $verf);
             return array($body, $befehl . ' / ' . $verf, '');
         }
-        $letzterFehler = $err !== '' ? $err
-            : ($body === false || $body === '' ? ('keine Antwort (HTTP ' . $code . ')')
-               : trim(substr(strip_tags((string) $body), 0, 120)));
+        $letzterFehler = cam_abruf_fehler($body, $code, $err);
     }
     /* Den gelernten Weg NICHT bei jedem Fehlschlag wegwerfen.
        Eine Kamera, die kurz nicht antwortet, hat ihren Befehl nicht geaendert;
@@ -3163,7 +3385,7 @@ function cam_fetch_jpeg($id = 1)
        die Annahme "der Weg stimmt noch" fragwuerdig. */
     $ac_b = cam_betrieb($id);
     if ((int) $ac_b['fehler'] >= 3) {
-        @unlink($merker);
+        @unlink(cam_weg_datei($id));
     }
     return array(false, '', $letzterFehler);
 }
@@ -3203,8 +3425,7 @@ function cam_diag($id = 1)
         $jpeg = ($body !== false && substr((string) $body, 0, 2) === "\xff\xd8");
         $zeilen[] = array('befehl' => 'VOLLSTAENDIGE URL', 'auth' => 'wie hinterlegt', 'http' => $code,
             'ms' => 0, 'ok' => $jpeg ? 1 : 0,
-            'antwort' => $jpeg ? ('JPEG, ' . round(strlen($body) / 1024) . ' kB')
-                : ($err !== '' ? $err : trim(substr(strip_tags((string) $body), 0, 80))));
+            'antwort' => $jpeg ? ('JPEG, ' . round(strlen($body) / 1024) . ' kB') : cam_abruf_fehler($body, $code, $err));
         if ($jpeg) {
             return $zeilen;
         }
@@ -3212,23 +3433,18 @@ function cam_diag($id = 1)
     foreach (array('url', 'basic', 'digest') as $verf) {
         foreach ($befehle as $befehl) {
             $url = cam_url($befehl, $verf === 'url', $id);
-            $start = microtime(true);
+            $start = cam_uhr();
             list($body, $code, $err) = cam_http($url, cam_zeitgrenze($id), $verf === 'url' ? '' : $verf, $id);
-            $ms = round((microtime(true) - $start) * 1000);
+            $ms = round((cam_uhr() - $start) * 1000);
             $jpeg = ($body !== false && substr((string) $body, 0, 2) === "\xff\xd8");
-            $antwort = $jpeg ? ('JPEG, ' . round(strlen($body) / 1024) . ' kB')
-                : ($err !== '' ? $err : trim(substr(strip_tags((string) $body), 0, 80)));
+            $antwort = $jpeg ? ('JPEG, ' . round(strlen($body) / 1024) . ' kB') : cam_abruf_fehler($body, $code, $err);
             $zeilen[] = array(
                 'befehl' => $befehl, 'auth' => $verf, 'http' => $code,
                 'ms' => $ms, 'ok' => $jpeg ? 1 : 0, 'antwort' => $antwort,
             );
             if ($jpeg) {
                 // Erfolgreichen Weg gleich merken
-                $p = cam_paths();
-                if (!is_dir($p['tmp'])) {
-                    @mkdir($p['tmp'], 0775, true);
-                }
-                @file_put_contents($p['tmp'] . '/weg' . cam_sx($id) . '.txt', $befehl . '|' . $verf);
+                cam_weg_merken($id, $befehl, $verf);
                 cam_log('Diagnose: erfolgreicher Weg gefunden - ' . $befehl . ' / ' . $verf);
                 return $zeilen;
             }
@@ -3294,7 +3510,6 @@ function cam_snapshot($anlass = 'manuell', $id = 1)
         'datei' => $name, 'anlass' => $anlass, 'zeit' => date('c', $ac_jetzt),
         'bytes' => strlen($body), 'objekte' => $objekte,
     )));
-    cam_cleanup();
     cam_mqtt(array('letztes_bild' . $sx => $name, 'anlass' . $sx => $anlass,
                    'zeit' . $sx => date('c', $ac_jetzt), 'objekte' . $sx => implode(',', $objekte)));
     /* Sofort senden (A10, seit 1.9.32): BILDER, PUSHAKTIV, PERSON, OBJEKTE,
@@ -3303,6 +3518,7 @@ function cam_snapshot($anlass = 'manuell', $id = 1)
        (gemeinsamer Merker). Vor den Webhooks: die brauchen bis zu 2 x 13 s. */
     cam_mqtt_zustand();
     cam_webhooks($name, $anlass, $objekte, $id);
+    if (cam_cleanup() > 0) { cam_mqtt_zustand(); }     // BILDER und CLIPS nach dem Aufraeumen
     return array(1, $name . ($objekte ? ' (' . implode(', ', $objekte) . ')' : ''));
 }
 
@@ -3318,20 +3534,24 @@ function cam_clip($anlass = 'klingel', $id = 1)
     $sx = cam_sx($id);
     $sek = max(2, min(60, (int) $cfg['clip_seconds']));
     $fps = max(1, min(5, (int) $cfg['clip_fps']));
-    $dir = cam_ordner_anlegen($id, 'clips') . '/' . date('Ymd_His') . '_' . preg_replace('/[^a-z0-9]/i', '', $anlass);
-    @mkdir($dir, 0775, true);
+    $oben = cam_ordner_anlegen($id, 'clips');
+    for ($i = 0; $i < 10; $i++) {     // zwei Ausloeser in derselben Sekunde: der zweite bekommt die naechste freie
+        $dir = $oben . '/' . date('Ymd_His', time() + $i) . '_' . preg_replace('/[^a-z0-9]/i', '', $anlass);
+        if (@mkdir($dir, 0775)) { break; }
+    }
     $nr = 0;          // fortlaufende Nummer im Ordner
     $n = 0;           // wirklich geschriebene Bilder
     $letztes = false; // Inhalt des letzten geschriebenen Bildes
     $letzter_pfad = '';
-    $ende = microtime(true) + $sek;
-    while (microtime(true) < $ende) {
+    $ende = cam_uhr() + $sek;
+    while (cam_uhr() < $ende) {
         list($body, $weg, $err) = cam_fetch_jpeg($id);
         if ($body !== false) {
             // Gezaehlt wird, was wirklich auf der Karte steht. Bis 1.9.7 zaehlte
             // die Nummer auch dann hoch, wenn das Schreiben fehlschlug - das
             // Protokoll meldete dann Bilder, die es nicht gibt.
             $datei = sprintf('%s/%03d.jpg', $dir, ++$nr);
+            if (!is_dir($dir)) { @mkdir($dir, 0775, true); }
             // Unteilbar (C6): ein gekuerztes Bild bleibt nicht in der Serie.
             if (cam_schreibe_unteilbar($datei, $body)) {
                 $n++;
@@ -3374,12 +3594,12 @@ function cam_clip($anlass = 'klingel', $id = 1)
             'datei' => $name, 'anlass' => $anlass, 'zeit' => date('c', $ac_jetzt),
             'bytes' => strlen($letztes), 'objekte' => $objekte,
         )));
-        cam_cleanup();
         cam_mqtt(array('letztes_bild' . $sx => $name, 'anlass' . $sx => $anlass,
                        'zeit' . $sx => date('c', $ac_jetzt), 'objekte' . $sx => implode(',', $objekte)));
         // Sofort senden (A10), wie in cam_snapshot().
         cam_mqtt_zustand();
         cam_webhooks($name, $anlass, $objekte, $id);
+        if (cam_cleanup() > 0) { cam_mqtt_zustand(); }
         return array(1, basename($dir) . ' (' . $n . ' Bilder'
             . ($objekte ? ', ' . implode(', ', $objekte) : '') . ')');
     }
@@ -3415,13 +3635,18 @@ function cam_aufraeum_lage()
         'mb'      => (int) $cfg['keep_mb'],
         'dateien' => 0,
         'bytes'   => 0,
+        'film_bytes' => 0,     // Zeitraffer-Filme: zaehlen nicht zur Grenze und werden nicht geloescht
+        'voll'    => 0,        // die vollste Reihe, gezaehlt wie in cam_cleanup(): je Kamera Bilder und Zeitraffer, die Bildserien aller Kameras zusammen
         'aeltestes' => 0,      // Unix-Zeit, 0 = keine Datei
     );
+    $serien = 0;
     foreach (cam_kameras() as $id) {
         $sx = cam_sx($id);
         foreach (array('/bilder' . $sx . '/*.jpg', '/timelapse' . $sx . '/*.jpg',
-                       '/clips' . $sx . '/*/*.jpg') as $muster) {
-            foreach (glob(cam_datadir() . $muster) ?: array() as $f) {
+                       '/clips' . $sx . '/*/*.jpg') as $i => $muster) {
+            $treffer = glob(cam_datadir() . $muster) ?: array();
+            if ($i < 2) { $aus['voll'] = max($aus['voll'], count($treffer)); }
+            foreach ($treffer as $f) {
                 $aus['dateien']++;
                 $aus['bytes'] += (int) @filesize($f);
                 $m = (int) @filemtime($f);
@@ -3430,15 +3655,39 @@ function cam_aufraeum_lage()
                 }
             }
         }
+        $serien += count(glob(cam_ordner($id, 'clips') . '/*', GLOB_ONLYDIR) ?: array());
+        $aus['film_bytes'] += (int) @filesize(cam_zeitraffer_video($id) ?: '/dev/null');
+    }
+    $aus['voll'] = max($aus['voll'], $serien);
+    $aus['fremd'] = array();     // Ordner von Kameraplaetzen, auf denen keine Kamera mehr steht: Anzahl und Bytes
+    for ($id = 2; $id <= CAM_MAX; $id++) {
+        if (in_array($id, cam_kameras(), true)) { continue; }
+        foreach (array('bilder' => '/*.jpg', 'timelapse' => '/*', 'clips' => '/*/*.jpg') as $art => $muster) {
+            $treffer = glob(cam_ordner($id, $art) . $muster) ?: array();
+            if ($treffer) { $aus['fremd'][$art . cam_sx($id)] = array(count($treffer), array_sum(array_map(function ($f) { return (int) @filesize($f); }, $treffer))); }
+        }
     }
     $aus['alter_tage'] = $aus['aeltestes'] > 0
         ? (int) floor((time() - $aus['aeltestes']) / 86400) : -1;
     /* Wuerde ueberhaupt eine der drei Grenzen greifen? Die Frage beantwortet
        die Meldung nach dem Knopfdruck - und der Reiter, auch ohne Knopfdruck. */
     $aus['greift'] = ($aus['tage'] > 0 && $aus['alter_tage'] >= $aus['tage'])
-        || ($aus['anzahl'] > 0 && $aus['dateien'] > $aus['anzahl'])
+        || ($aus['anzahl'] > 0 && $aus['voll'] > $aus['anzahl'])
         || ($aus['mb'] > 0 && $aus['bytes'] > $aus['mb'] * 1024 * 1024);
     return $aus;
+}
+
+/** Die neuesten zuerst. Aufnahmen aus der Zukunft (Uhr zurueckgestellt) stehen hinter denen des letzten Tages. */
+function cam_neueste_zuerst(array $pfade)
+{
+    $jetzt = time();
+    $r = array();
+    foreach ($pfade as $f) {
+        $m = (float) @filemtime($f);
+        $r[$f] = $m + ($m > $jetzt + 5 ? 1e11 : ($m > $jetzt - 86400 ? 2e11 : 0.0));
+    }
+    arsort($r, SORT_NUMERIC);
+    return array_keys($r);
 }
 
 function cam_cleanup()
@@ -3474,14 +3723,8 @@ function cam_cleanup()
                Aufbewahrungszeit hinweg war das Archiv leer, und
                letztesbild.json zeigte auf eine Datei, die es nicht mehr gab.
                README und Kommentar sagen das Gegenteil zu. */
-            $behalten = '';
-            if ($dateien) {
-                $sortiert = $dateien;
-                usort($sortiert, function ($a, $b) { return filemtime($b) - filemtime($a); });
-                $behalten = $sortiert[0];
-            }
-            foreach ($dateien as $f) {
-                if ($f !== $behalten && filemtime($f) < $grenze) {
+            foreach (array_slice(cam_neueste_zuerst($dateien), 1) as $f) {
+                if ((int) @filemtime($f) < $grenze) {
                     @unlink($f);
                     $weg++;
                 }
@@ -3489,8 +3732,7 @@ function cam_cleanup()
             $dateien = glob(cam_datadir() . $muster) ?: array();
         }
         if ($max > 0 && count($dateien) > $max) {
-            usort($dateien, function ($a, $b) { return filemtime($b) - filemtime($a); });
-            foreach (array_slice($dateien, $max) as $f) {
+            foreach (array_slice(cam_neueste_zuerst($dateien), $max) as $f) {
                 @unlink($f);
                 $weg++;
             }
@@ -3504,8 +3746,10 @@ function cam_cleanup()
         }
     }
     if ($grenze > 0) {
-        foreach ($clips as $d) {
-            if (filemtime($d) < $grenze) {
+        $neueste = array();     // je Kamera bleibt die neueste Serie stehen, wie bei den Bildern
+        foreach (cam_neueste_zuerst($clips) as $d) {
+            if (!isset($neueste[dirname($d)])) { $neueste[dirname($d)] = $d; continue; }
+            if ((int) @filemtime($d) < $grenze) {
                 foreach (glob($d . '/*') ?: array() as $f) {
                     @unlink($f);
                 }
@@ -3521,8 +3765,7 @@ function cam_cleanup()
         }
     }
     if ($max > 0 && count($clips) > $max) {
-        usort($clips, function ($a, $b) { return filemtime($b) - filemtime($a); });
-        foreach (array_slice($clips, $max) as $d) {
+        foreach (array_slice(cam_neueste_zuerst($clips), $max) as $d) {
             foreach (glob($d . '/*') ?: array() as $f) {
                 @unlink($f);
             }
@@ -3543,7 +3786,7 @@ function cam_cleanup()
             foreach (array('/bilder' . $ac_s . '/*.jpg', '/timelapse' . $ac_s . '/*.jpg',
                            '/clips' . $ac_s . '/*/*.jpg') as $muster) {
                 foreach (glob(cam_datadir() . $muster) ?: array() as $f) {
-                    $alle[$f] = filemtime($f);
+                    $alle[$f] = 1;
                 }
             }
         }
@@ -3551,24 +3794,26 @@ function cam_cleanup()
         foreach (array_keys($alle) as $f) { $summe += (int) @filesize($f); }
         $ziel = $mb * 1024 * 1024;
         if ($summe > $ziel) {
-            asort($alle);                       // aelteste zuerst
-            foreach (array_keys($alle) as $f) {
+            $geleert = array();
+            foreach (array_reverse(cam_neueste_zuerst(array_keys($alle))) as $f) {
                 if ($summe <= $ziel || count($alle) <= 1) { break; }
                 $summe -= (int) @filesize($f);
                 @unlink($f);
                 unset($alle[$f]);
+                $geleert[dirname($f)] = 1;
                 $weg++;
             }
-            // Leergeraeumte Serienordner mitnehmen.
+            // Leergeraeumte Serienordner mitnehmen; ein frischer leerer gehoert einer Serie, die gerade beginnt.
             foreach (cam_kameras() as $ac_id) {
                 foreach (glob(cam_ordner($ac_id, 'clips') . '/*', GLOB_ONLYDIR) ?: array() as $d) {
-                    if (!glob($d . '/*.jpg')) { @rmdir($d); }
+                    if (!glob($d . '/*.jpg') && (isset($geleert[$d]) || abs(time() - (int) @filemtime($d)) > 600)) { @rmdir($d); }
                 }
             }
         }
     }
 
     if ($weg > 0) {
+        foreach (cam_kameras() as $ac_id) { @unlink(cam_schaubild_index_datei($ac_id)); }
         cam_log('Aufraeumen: ' . $weg . ' Aufnahmen entfernt (Alter: '
             . ($tage > 0 ? $tage . ' Tage' : 'unbegrenzt') . ', Hoechstzahl: '
             . ($max > 0 ? $max : 'unbegrenzt') . ')');
@@ -3718,13 +3963,19 @@ function cam_ai($datei)
     ));
     $antwort = curl_exec($ch);
     $fehler = curl_error($ch);
+    $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
     if (PHP_VERSION_ID < 80000) { curl_close($ch); }
     if ($antwort === false) {
         cam_log('FEHLER Objekterkennung: ' . $fehler);
         return array();
     }
     $d = @json_decode((string) $antwort, true);
-    if (!is_array($d) || empty($d['predictions'])) {
+    if ($code >= 400 || !is_array($d) || (isset($d['success']) && !$d['success'])) {
+        $grund = is_array($d) && isset($d['error']) && is_string($d['error']) ? ': ' . substr($d['error'], 0, 120) : (is_array($d) ? '' : ', kein JSON');
+        cam_log_selten('ki_antwort', 'FEHLER Objekterkennung: HTTP ' . $code . $grund . ' (hoechstens einmal je Stunde gemeldet)');
+        return array();
+    }
+    if (empty($d['predictions'])) {
         return array();
     }
     $objekte = array();
@@ -3830,9 +4081,9 @@ function cam_test($id = 1)
      * Schnappschuesse tadellos liefen - und der Text schickte den Anwender zu
      * Benutzer und Passwort, wo nichts falsch war.
      */
-    $start = microtime(true);
+    $start = cam_uhr();
     list($body, $weg, $err) = cam_fetch_jpeg($id);
-    $ms = round((microtime(true) - $start) * 1000);
+    $ms = round((cam_uhr() - $start) * 1000);
     if ($body === false || $body === '') {
         return 'FEHLER: ' . ($err !== '' ? $err : cam_t('TEST.E_KEINE_ANTWORT'))
              . ' - Adresse, Benutzer und Passwort pruefen. Der Knopf "Diagnose" '
@@ -3859,6 +4110,13 @@ function cam_test($id = 1)
  *     Dateisystem Verknuepfungen kennt.
  * ================================================================== */
 
+/** Ist das der Name einer eigenen Aufnahme? Bild Ymd_His-mmm_anlass.jpg, Serie (Ordner) Ymd_His_anlass, Zeitraffer Y-m-d.jpg. */
+function cam_archivname($art, $name)
+{
+    $m = array('bild' => '/^\d{8}_\d{6}-\d{3}_[a-z0-9]*\.jpg\z/i', 'serie' => '/^\d{8}_\d{6}_[a-z0-9]*\z/i', 'zeitraffer' => '/^\d{4}-\d{2}-\d{2}\.jpg\z/');
+    return isset($m[$art]) && preg_match($m[$art], $name) === 1;
+}
+
 /**
  * Loest eine Anfrage in einen Dateipfad auf - oder gibt '' zurueck.
  * $art: 'bild' | 'zeitraffer' | 'serie'
@@ -3875,14 +4133,13 @@ function cam_archivdatei($art, $name, $nr = 0, $id = 1)
     // Der Ordner traegt die Kennziffer der Kamera: bilder, bilder2, ...
     $sx = cam_sx($id);
     $pfad = '';
-    if ($art === 'bild' && preg_match('/^\d{8}_\d{6}-\d{3}_[a-z0-9]*\.jpg$/i', $name)) {
-        // erzeugt in cam_snapshot(): Ymd_His-mmm_anlass.jpg
+    if (!cam_archivname($art, $name)) {
+        return '';
+    } elseif ($art === 'bild') {
         $pfad = $wurzel . '/bilder' . $sx . '/' . $name;
-    } elseif ($art === 'zeitraffer' && preg_match('/^\d{4}-\d{2}-\d{2}\.jpg$/', $name)) {
-        // erzeugt in cam_timelapse(): Y-m-d.jpg
+    } elseif ($art === 'zeitraffer') {
         $pfad = $wurzel . '/timelapse' . $sx . '/' . $name;
-    } elseif ($art === 'serie' && preg_match('/^\d{8}_\d{6}_[a-z0-9]*$/i', $name)) {
-        // erzeugt in cam_clip(): Ordner Ymd_His_anlass, darin %03d.jpg
+    } else {
         $n = (int) $nr;
         if ($n < 1 || $n > 999) {
             return '';
@@ -3894,7 +4151,7 @@ function cam_archivdatei($art, $name, $nr = 0, $id = 1)
     }
     $echt = realpath($pfad);
     // Der aufgeloeste Pfad muss unterhalb des Datenverzeichnisses liegen.
-    if ($echt === false || strpos($echt, $wurzel) !== 0) {
+    if ($echt === false || strpos($echt, $wurzel . DIRECTORY_SEPARATOR) !== 0) {
         return '';
     }
     return $echt;
@@ -3923,7 +4180,7 @@ function cam_erreichbar_gealtert(array $b, $takt)
         return array($w, false);
     }
     $ts = (isset($b['geprueft']) && (string) $b['geprueft'] !== '') ? strtotime((string) $b['geprueft']) : false;
-    if ($ts === false || $ts <= 0 || (time() - $ts) > 3 * $takt * 60) {
+    if ($ts === false || $ts <= 0 || abs(time() - $ts) > 3 * $takt * 60) {
         return array(0, true);
     }
     return array($w, false);
@@ -3943,7 +4200,7 @@ function cam_state($id = 1)
     if (is_array($letzte) && !empty($letzte['zeit'])) {
         $ac_ts = strtotime((string) $letzte['zeit']);
         if ($ac_ts !== false && $ac_ts > 0) {
-            $alter = max(0, (int) round((time() - $ac_ts) / 60));
+            $alter = abs((int) round((time() - $ac_ts) / 60));
         }
     }
     $tl = glob(cam_ordner($id, 'timelapse') . '/*.jpg') ?: array();
@@ -3956,7 +4213,7 @@ function cam_state($id = 1)
     if ($ac_hs !== '') {
         $ac_h = strtotime($ac_hs);
         if ($ac_h !== false && $ac_h > 0) {
-            $herz = max(0, (int) round((time() - $ac_h) / 60));
+            $herz = abs((int) round((time() - $ac_h) / 60));
         }
     }
     $ac_eg = cam_erreichbar_gealtert($b, isset($cfg['pruef_minuten']) ? $cfg['pruef_minuten'] : 0);
@@ -3997,7 +4254,7 @@ function cam_ptest_active()
     if (!is_file($f)) {
         return 0;
     }
-    if (time() - (int) @file_get_contents($f) > 300) {
+    if (abs(time() - (int) @file_get_contents($f)) > 300) {
         @unlink($f);
         return 0;
     }
@@ -4019,7 +4276,11 @@ function cam_push_active($id = 1)
     if ($ac_z === false || $ac_z <= 0) {
         return 0;
     }
-    return (time() - $ac_z) < $min * 60 ? 1 : 0;
+    $nah = abs(time() - $ac_z) < $min * 60;
+    $f = cam_paths()['tmp'] . '/push_vorbei' . cam_sx($id) . '.txt';
+    $vorbei = is_file($f) && @file_get_contents($f) === (string) $letzte['zeit'];
+    if (!$nah && !$vorbei && $ac_z > time()) { @file_put_contents($f, (string) $letzte['zeit'], LOCK_EX); }     // Uhr zurueckgestellt: diese Aufnahme meldet nie wieder
+    return $nah && !$vorbei ? 1 : 0;
 }
 
 /* ---------------- MQTT (LoxBerry MQTT Gateway) ---------------- */
@@ -4138,7 +4399,7 @@ function cam_mqtt_retained($schluessel)
     /* Kennziffer der Kamera abschneiden - aber nur, wenn der Stamm wirklich
        ein Thema ist (dieselbe Falle wie bei cam_regel(): "webhook2" darf
        nicht zu einem Stamm "webhook" werden, den es nicht gibt). */
-    if (preg_match('/^(.*?)([2-9][0-9]*)$/', $s, $m)) {
+    if (preg_match('/^(.*?)([2-9][0-9]*)\z/', $s, $m)) {
         $nr = (int) $m[2];
         if ($nr >= 2 && $nr <= CAM_MAX) {
             if (array_key_exists($m[1], $zusatz)) {
@@ -4226,7 +4487,7 @@ function cam_mqtt_thema_bekannt($schluessel)
     if (array_key_exists($s, $zusatz) || isset($felder[$s])) {
         return true;
     }
-    if (preg_match('/^(.*?)([2-9][0-9]*)$/', $s, $m)) {
+    if (preg_match('/^(.*?)([2-9][0-9]*)\z/', $s, $m)) {
         $nr = (int) $m[2];
         if ($nr >= 2 && $nr <= CAM_MAX
             && (array_key_exists($m[1], $zusatz) || isset($felder[$m[1]]))) {
@@ -4426,7 +4687,7 @@ function cam_mqtt_zustand($erzwingen = false)
        wieder (Faelle R9, R10, R12). */
     $form = cam_mqtt_form($praefix, array_keys($werte));
     $jetzt = time();
-    $voll_alt = (isset($vorher['_voll']) && preg_match('/^[0-9]{1,12}$/', (string) $vorher['_voll']))
+    $voll_alt = (isset($vorher['_voll']) && preg_match('/^[0-9]{1,12}\z/', (string) $vorher['_voll']))
         ? (int) $vorher['_voll'] : -1;
     $voll = $erzwingen
         || !isset($vorher['_form']) || (string) $vorher['_form'] !== $form
@@ -4818,7 +5079,7 @@ function cam_formulare_pruefen()
         return $aus;
     }
     $aus['gelesen'] = true;
-    preg_match_all('#<form\b[^>]*>(.*?)</form>#s', $q, $m);
+    preg_match_all('#<form\b(?![^>]*method="get")[^>]*>(.*?)</form>#s', $q, $m);     // ein Filter per GET aendert nichts
     foreach ($m[1] as $i => $inhalt) {
         $aus['formen']++;
         if (strpos($inhalt, 'name="formtoken"') === false || strpos($inhalt, 'cam_formtoken()') === false) {
@@ -4849,7 +5110,7 @@ function cam_endpunkt_pruefen()
     if ($p['lbhome'] === '') {
         return array(-1, '', 0, '');
     }
-    $port = (isset($_SERVER['SERVER_PORT']) && (int) $_SERVER['SERVER_PORT'] > 0) ? (int) $_SERVER['SERVER_PORT'] : 80;
+    $port = cam_webport();
     $url = 'http://127.0.0.1' . ($port !== 80 ? ':' . $port : '') . '/plugins/' . rawurlencode($p['ordner']) . '/cam.php';
     $ctx = stream_context_create(array('http' => array('timeout' => 3, 'ignore_errors' => true,
         'follow_location' => 0, 'max_redirects' => 1, 'user_agent' => 'LoxBerry ACTi-Plugin Selbsttest')));
@@ -4868,7 +5129,7 @@ function cam_endpunkt_pruefen()
     return array(0, $url, (int) $r[1], substr($auszug, 0, 80));
 }
 
-function cam_pruefungen()
+function cam_pruefungen($offen = false)
 {
     $cfg = cam_config();
     $p = cam_paths();
@@ -4996,28 +5257,39 @@ function cam_pruefungen()
        sie das auch. Ein Haken auf "0 Bilder, 0 Serien, 0 Zeitrafferbilder"
        beruhigt an genau der Stelle, an der jemand hinsieht, weil nichts
        ankommt. */
-    $ac_ges = (int) $st['bilder'] + (int) $st['clips'] + (int) $st['timelapse'];
+    $ac_sum = array('bilder' => 0, 'clips' => 0, 'timelapse' => 0);
+    foreach (cam_kameras() as $ac_kid) {
+        $ac_ks = $ac_kid === 1 ? $st : cam_state($ac_kid);
+        foreach ($ac_sum as $ac_k => $ac_n) { $ac_sum[$ac_k] = $ac_n + (int) $ac_ks[$ac_k]; }
+    }
+    $ac_ges = array_sum($ac_sum);
     $zeile($ac_ges > 0 ? 1 : -1, cam_t('TEST.F_ARCHIV'),
         $ac_ges > 0
-            ? sprintf(cam_t('TEST.A_ARCHIV'), (int) $st['bilder'], (int) $st['clips'],
-                      (int) $st['timelapse'], (int) $cfg['keep_days'])
+            ? sprintf(cam_t('TEST.A_ARCHIV'), $ac_sum['bilder'], $ac_sum['clips'], $ac_sum['timelapse'], (int) $cfg['keep_days'])
             : cam_t('TEST.A_ARCHIV_LEER'));
+    list($ac_mg, $ac_ms) = cam_medien_pruefen();
+    $zeile($ac_ms ? 0 : ($ac_mg > 0 ? 1 : -1), cam_t('TEST.F_MEDIEN'),
+        $ac_ms ? sprintf(cam_t('TEST.A_MEDIEN_FEHL'), cam_e(implode(', ', $ac_ms))) : ($ac_mg > 0 ? sprintf(cam_t('TEST.A_MEDIEN_OK'), $ac_mg) : cam_t('TEST.A_ARCHIV_LEER')));
 
     /* Zeitraffer und Bereinigung - laufen sie? */
-    foreach (array(
-        array('timelapse_am.txt', 'TEST.F_TIMELAPSE', 'TEST.A_TIMELAPSE_OK', 'TEST.A_TIMELAPSE_NIE', !empty($cfg['timelapse'])),
-        array('cleanup_am.txt',   'TEST.F_CLEANUP',   'TEST.A_CLEANUP_OK',   'TEST.A_CLEANUP_NIE',   true),
-    ) as $eintrag) {
-        list($datei, $frage, $ok, $nie, $aktiv) = $eintrag;
-        if (!$aktiv) {
-            $zeile(-1, cam_t($frage), cam_t('TEST.A_TIMELAPSE_AUS'));
-            continue;
+    foreach (cam_kameras() as $ac_kid) {
+        $ac_frage = cam_t('TEST.F_TIMELAPSE') . ($ac_mehrere ? ' (' . cam_e(cam_kname($ac_kid)) . ')' : '');
+        $ac_tb = glob(cam_ordner($ac_kid, 'timelapse') . '/????-??-??.jpg') ?: array();
+        $ac_tl = $ac_tb ? basename(end($ac_tb), '.jpg') : '';
+        list($ac_tn) = cam_zeitraffer_versuche($ac_kid, date('Y-m-d'));
+        if (empty($cfg['timelapse'])) {
+            $zeile(-1, $ac_frage, cam_t('TEST.A_TIMELAPSE_AUS'));
+        } elseif ($ac_tn > 0 && $ac_tl !== date('Y-m-d')) {
+            $zeile(0, $ac_frage, sprintf(cam_t('TEST.A_TIMELAPSE_FEHLT'), $ac_tn, $ac_tl !== '' ? cam_e($ac_tl) : '–'));
+        } elseif ($ac_tl === '') {
+            $zeile(-1, $ac_frage, cam_t('TEST.A_TIMELAPSE_NIE'));
+        } else {
+            $zeile($ac_tl >= date('Y-m-d', strtotime('yesterday')) ? 1 : -1, $ac_frage, sprintf(cam_t('TEST.A_TIMELAPSE_OK'), cam_e($ac_tl)));
         }
-        $f = $p['tmp'] . '/' . $datei;
-        $letzter = is_file($f) ? trim((string) @file_get_contents($f)) : '';
-        $zeile($letzter !== '' ? 1 : -1, cam_t($frage),
-            $letzter !== '' ? sprintf(cam_t($ok), cam_e($letzter)) : cam_t($nie));
     }
+    $ac_cf = $p['tmp'] . '/cleanup_am.txt';
+    $ac_cl = is_file($ac_cf) ? trim((string) @file_get_contents($ac_cf)) : '';
+    $zeile($ac_cl !== '' ? 1 : -1, cam_t('TEST.F_CLEANUP'), $ac_cl !== '' ? sprintf(cam_t('TEST.A_CLEANUP_OK'), cam_e($ac_cl)) : cam_t('TEST.A_CLEANUP_NIE'));
 
     /* ffmpeg - fuer Clips und Zeitraffer-Video */
     $ff = cam_ffmpeg();
@@ -5099,7 +5371,7 @@ function cam_pruefungen()
         // Seit 1.9.32: was cam_mqtt_zustand() als Zusatzwert mitsendet (zeit_unix), gilt als gesendet.
         $ac_zz = array_keys(cam_mqtt_zustand_zusatz(1));
         foreach (array_keys(cam_mqtt_themenliste()) as $ac_t) {
-            $ac_stamm = preg_match('/^(.*?)([2-9])$/', $ac_t, $ac_mm)
+            $ac_stamm = preg_match('/^(.*?)([2-9])\z/', $ac_t, $ac_mm)
                 && (int) $ac_mm[2] <= CAM_MAX && (isset($ac_qt[$ac_mm[1]]) || in_array($ac_mm[1], $ac_zz, true))
                 ? $ac_mm[1] : $ac_t;
             $ac_feld = (isset($ac_felder[$ac_t]) && !empty($ac_felder[$ac_t][5])) || in_array($ac_stamm, $ac_zz, true);
@@ -5228,13 +5500,21 @@ function cam_pruefungen()
             $zeile(0, cam_t('TEST.F_HEIL'), cam_t('TEST.A_HEIL_KAPUTT'));
         } elseif (!cam_hat_token($ac_hd)) {
             $zeile(0, cam_t('TEST.F_HEIL'), cam_t('TEST.A_HEIL_OHNE_TOKEN'));
-        } elseif (is_file($p['config'] . '.kaputt')) {
+        } elseif ($ac_kap = glob($p['config'] . '.kaputt*')) {
+            $ac_kn = end($ac_kap);
             $zeile(-1, cam_t('TEST.F_HEIL'), sprintf(cam_t('TEST.A_HEIL_KAPUTT_ALT'),
-                cam_e(basename($p['config']) . '.kaputt'), date('d.m.Y H:i', (int) filemtime($p['config'] . '.kaputt'))));
+                cam_e(implode(', ', array_map('basename', $ac_kap))), date('d.m.Y H:i', (int) filemtime($ac_kn))));
         } else {
             $zeile(1, cam_t('TEST.F_HEIL'), cam_t('TEST.A_HEIL_OK'));
         }
     }
+    $ac_lb = cam_lade_b();
+    $ac_ls = sicherung_lade_saetze($ac_lb, cam_lade_beanstandungen());
+    $zeile($ac_ls ? 0 : 1, sicherung_t('K_LADE_FRAGE', $ac_lb), $ac_ls ? implode(' ', $ac_ls) : sicherung_t('K_LADE_KEINE', $ac_lb));
+    list($ac_as, $ac_ah) = ansage_pruefzeile(cam_ansage_pruefblock($cfg), $offen, cam_ansage_k());
+    $zeile($ac_as, cam_t('TEST.F_ANSAGE'), $ac_ah);
+    list($ac_ms, $ac_mt) = meld_pruefzeile(cam_meld_block($cfg), cam_meld_bean($cfg), cam_meld_k());
+    $zeile($ac_ms, cam_t('SIGNALMELDUNG.F_TEST'), cam_e($ac_mt));
 
     /* Vorlage wohlgeformt - gehoert hierher, nicht erst in die Pruefung vor
        dem Ausliefern: eine kaputte Vorlage merkt der Anwender sonst erst in
@@ -5504,7 +5784,7 @@ function cam_log_selten($schluessel, $text, $sekunden = 3600)
     $d = cam_paths()['tmp'];
     $f = $d . '/gemeldet_' . preg_replace('/[^a-z0-9_]/', '', (string) $schluessel);
     $roh = is_file($f) ? trim((string) @file_get_contents($f)) : '';
-    if (preg_match('/^[0-9]{1,12}$/', $roh) && abs(time() - (int) $roh) < (int) $sekunden) {
+    if (preg_match('/^[0-9]{1,12}\z/', $roh) && abs(time() - (int) $roh) < (int) $sekunden) {
         return;
     }
     if (!is_dir($d)) { @mkdir($d, 0775, true); }
@@ -5585,9 +5865,9 @@ function cam_mqtt_behalten_liste(array $themen)
     $lies = function ($n) use ($s) {
         $d = '';
         /* bis 1.9.34 ohne Frist: ein Broker, der ein Paket ankuendigt und nur tropfenweise liefert, hielt den Leser fest. Schweigt er ganz, greift schon stream_set_timeout(). */
-        $lies_bis = microtime(true) + 5.0;
+        $lies_bis = cam_uhr() + 5.0;
         while (strlen($d) < $n) {
-            if (microtime(true) >= $lies_bis) { return null; }
+            if (cam_uhr() >= $lies_bis) { return null; }
             $t = @fread($s, $n - strlen($d));
             if ($t === false || $t === '') {
                 $meta = stream_get_meta_data($s);
@@ -5637,8 +5917,8 @@ function cam_mqtt_behalten_liste(array $themen)
             @fwrite($s, chr(0x82) . $laenge(strlen($sub)) . $sub);
             $bestaetigt = false;
             $abgelehnt = false;
-            $ende = microtime(true) + 3.0;
-            while (microtime(true) < $ende) {
+            $ende = cam_uhr() + 3.0;
+            while (cam_uhr() < $ende) {
                 $pk = $paket();
                 if ($pk === null) { break; }           // Zeitablauf: nichts mehr gekommen
                 $art = $pk[0] >> 4;
@@ -5655,7 +5935,7 @@ function cam_mqtt_behalten_liste(array $themen)
                     if ($abgelehnt) { break; }
                     $bestaetigt = true;
                     // Zurueckbehaltenes kommt unmittelbar nach dem SUBACK.
-                    $ende = min($ende, microtime(true) + 1.0);
+                    $ende = min($ende, cam_uhr() + 1.0);
                 } elseif ($art === 3 && strlen($pk[1]) >= 2) {
                     $tl = unpack('n', substr($pk[1], 0, 2));
                     $t = substr($pk[1], 2, $tl[1]);
@@ -5743,7 +6023,7 @@ function cam_mqtt_altlast($praefix)
     $blind = $p['datadir'] . '/retain_altlast_blind_am';
     clearstatcache(true, $blind);
     $zuletzt = is_file($blind) ? trim((string) @file_get_contents($blind)) : '';
-    if (preg_match('/^[0-9]{1,12}$/', $zuletzt) && abs(time() - (int) $zuletzt) < 3600) {
+    if (preg_match('/^[0-9]{1,12}\z/', $zuletzt) && abs(time() - (int) $zuletzt) < 3600) {
         return array('lage' => 'unbekannt', 'themen' => array());
     }
     if (!is_dir($p['datadir'])) { @mkdir($p['datadir'], 0775, true); }
@@ -6191,7 +6471,7 @@ function cam_rueckspiel_befund()
  * Entscheidungen 1-3 und E-E1 bis E-E23 (Musterprojekt/
  * ENTSCHEIDUNGEN_GRUPPE25_ACTI.md), Entwurf entwurf_gruppe25_ac.txt
  * (Abschnitte 2 und 3). Lese-Regel und Spaetliste, Lebenszeichen ueber
- * MQTT, sofort senden, Namenstabelle, Befehlsbruecke 1.0.1, abgekoppelte
+ * MQTT, sofort senden, Namenstabelle, Befehlsbruecke, abgekoppelte
  * Aufnahme, Test-Push, Zeitraffer im Archiv, Protokoll und cron.err.
  * ================================================================== */
 
@@ -6361,7 +6641,7 @@ function cam_mqtt_namenstabelle(array $cfg)
     foreach (cam_mqtt_themenliste() as $t => $d) {
         $stamm = $t;
         $kamera = 1;
-        if (preg_match('/^(.*?)([2-9])$/', $t, $m) && (int) $m[2] <= CAM_MAX
+        if (preg_match('/^(.*?)([2-9])\z/', $t, $m) && (int) $m[2] <= CAM_MAX
             && (isset($felder[$m[1]]) || array_key_exists($m[1], $zusatz))) {
             $stamm = $m[1];
             $kamera = (int) $m[2];
@@ -6481,7 +6761,7 @@ function cam_gesund_lage()
     $herz = cam_herz_lesen($ordner . '/herzschlag.json');
     if (is_file(meld_merker_ersatz($ordner . '/herzschlag.json'))) { $b[] = array(4, cam_t('GESUND.DATEN')); }
     $ts = isset($herz['herz']) ? strtotime((string) $herz['herz']) : false;
-    $alter = $ts ? max(0, time() - $ts) : -1;
+    $alter = $ts ? abs(time() - $ts) : -1;
     $lauf = gesund_b_alter('LAUF', $alter, 900, 300);
     $takt = max(0, (int) $cfg['pruef_minuten']);
     $lb = gesund_laufzeit();
@@ -6610,9 +6890,7 @@ function cam_aufnahme_starten($art, $kamera, $anlass, $quelle = 'mqtt')
     if ($art !== 'foto' && $art !== 'clip') {
         return array('ok' => false, 'grund' => 'Art unbekannt');
     }
-    $kc = cam_kcfg($kamera);
-    if ($kamera < 1 || $kamera > CAM_MAX || !in_array($kamera, cam_kameras(), true)
-        || trim((string) $kc['host']) === '') {
+    if ($kamera < 1 || $kamera > CAM_MAX || !in_array($kamera, cam_kameras(), true) || !cam_hat_quelle($kamera)) {
         return array('ok' => false, 'grund' => 'Kamera ' . $kamera . ' nicht eingerichtet');
     }
     if (!is_string($anlass) || !preg_match('/^[a-z0-9]{1,20}\z/', $anlass)) {
@@ -6645,7 +6923,7 @@ function cam_aufnahme_starten($art, $kamera, $anlass, $quelle = 'mqtt')
     if ($skript === '') {
         return array('ok' => false, 'grund' => 'cam_cron.php nicht gefunden');
     }
-    $php = (defined('PHP_BINARY') && PHP_BINARY !== '' && is_executable(PHP_BINARY)) ? PHP_BINARY : 'php';
+    $php = cam_php_cli();
     $befehl = 'for f in /proc/$$/fd/*; do n=${f##*/}; [ "$n" -gt 2 ] 2>/dev/null && eval "exec $n>&-"; done; '
             . 'exec ' . escapeshellarg($php) . ' ' . escapeshellarg($skript) . ' --aufnahme '
             . escapeshellarg($art) . ' ' . (int) $kamera . ' ' . cam_shell_arg($anlass) . ' ' . cam_shell_arg((string) $quelle);
@@ -6717,7 +6995,7 @@ function cam_aufnahme_lauf(array $args)
     return 0;
 }
 
-/* ---------------- Befehlsbruecke 1.0.1 (Entscheidung 2, E-E1 bis E-E5) ----------------
+/* ---------------- Befehlsbruecke (Entscheidung 2, E-E1 bis E-E5) ----------------
  * Stammfassung byte-gleich unter bin/befehlsbruecke.php und .sh; linieneigen ist nur
  * bin/befehle_zuordnung.php. Der Waechter laeuft im Minutentakt (cam_cron.php, vor Zeitraffer,
  * Bereinigung und Erreichbarkeit); der Dienst selbst ist ereignisgetrieben. */
@@ -6837,7 +7115,7 @@ function cam_bruecke_lage()
     }
     $zu = bb_zustand_lesen();
     $pids = bb_dienste();
-    $alter = (is_array($zu) && isset($zu['ts'])) ? time() - (int) $zu['ts'] : null;
+    $alter = (is_array($zu) && isset($zu['ts'])) ? abs(time() - (int) $zu['ts']) : null;
     if ($pids && $alter !== null && $alter <= BB_WACHE_GRENZE && !empty($zu['abo'])) {
         $zl = (isset($zu['zaehler']) && is_array($zu['zaehler'])) ? $zu['zaehler'] : array();
         $txt = sprintf(cam_t('BEFEHL.T_LAEUFT'), cam_e(implode(' ', $pids)),
@@ -6847,7 +7125,7 @@ function cam_bruecke_lage()
         if ($lz !== null && isset($lz['name'])) {
             $txt .= ' ' . sprintf(cam_t('BEFEHL.T_LETZTER'), cam_e((string) $lz['name']),
                 cam_e(isset($lz['ergebnis']) ? (string) $lz['ergebnis'] : '-'),
-                isset($lz['zeit']) ? max(0, time() - (int) $lz['zeit']) : 0);
+                isset($lz['zeit']) ? abs(time() - (int) $lz['zeit']) : 0);
         } else {
             $txt .= ' ' . cam_t('BEFEHL.T_KEINER');
         }
@@ -7009,6 +7287,111 @@ function cam_protokoll_leeren()
 
 /* ---------------- Zeitraffer im Archiv (A9, E3; E-E15) und Livebild-Reste (A6, N15) ---------------- */
 
+function cam_schaubild_index_datei($id) { return cam_paths()['tmp'] . '/schaubild_index_' . (int) $id . '.json'; }
+
+/**
+ * Verzeichnis des Archivs einer Kamera auf der RAM-Disk: Aufnahmen der letzten sieben Tage, Anzahl und Groesse.
+ * Es gilt, solange sich die drei Ordner nicht geaendert haben, hoechstens 15 Minuten.
+ */
+function cam_schaubild_index($id)
+{
+    $f = cam_schaubild_index_datei($id);
+    $ab = strtotime('today -6 days');
+    $jetzt = time();
+    clearstatcache();
+    $mt = array();
+    foreach (array('bilder', 'clips', 'timelapse') as $wo) { $mt[] = (int) @filemtime(cam_ordner($id, $wo)); }
+    $x = is_file($f) ? json_decode((string) @file_get_contents($f), true) : null;
+    if (is_array($x) && isset($x['v'], $x['ab'], $x['mt'], $x['stand'], $x['liste'], $x['zahl'], $x['bytes']) && $x['v'] === 1 && $x['ab'] === $ab && $x['mt'] === $mt
+        && abs($jetzt - (int) $x['stand']) <= (empty($x['kurz']) ? 900 : 5)) {
+        return $x;
+    }
+    /* Kurz gilt es, wenn sich in dieser Sekunde noch etwas aendern kann oder eine Bildserie laeuft: deren Bilder aendern nur ihren eigenen Ordner. */
+    $x = array('v' => 1, 'ab' => $ab, 'mt' => $mt, 'stand' => $jetzt, 'kurz' => max($mt) >= $jetzt - 1, 'liste' => array(), 'zahl' => array('bilder' => 0, 'clips' => 0, 'timelapse' => 0, 'dateien' => 0), 'bytes' => 0);
+    foreach (array('bilder' => '/^(\d{8})_(\d{6})-\d{3}_([a-z0-9]*)\.jpg\z/i', 'clips' => '/^(\d{8})_(\d{6})_([a-z0-9]*)\z/i', 'timelapse' => '') as $wo => $muster) {
+        $d = cam_ordner($id, $wo);
+        foreach (is_dir($d) ? (array) @scandir($d) : array() as $n) {
+            $n = (string) $n;
+            if ($n === '' || $n[0] === '.') { continue; }
+            $serie = $wo === 'clips';
+            if ($serie ? !is_dir($d . '/' . $n) : substr($n, -4) !== '.jpg') { continue; }
+            $x['zahl'][$wo]++;
+            foreach ($serie ? (glob($d . '/' . $n . '/*.jpg') ?: array()) : array($d . '/' . $n) as $datei) {
+                $x['zahl']['dateien']++;
+                $x['bytes'] += (int) @filesize($datei);
+            }
+            if ($muster === '' || preg_match($muster, $n, $m) !== 1) { continue; }
+            $ts = strtotime($m[1] . 'T' . $m[2]);
+            if ($ts === false || $ts < $ab) { continue; }
+            $bis = $serie ? min($ts + 120, max($ts, (int) @filemtime($d . '/' . $n))) : $ts;
+            if ($serie && abs($jetzt - $ts) < 180) { $x['kurz'] = true; }
+            $x['liste'][] = array('ts' => $ts, 'bis' => $bis, 'anlass' => strtolower($m[3]), 'serie' => $serie, 'datei' => $n);
+        }
+    }
+    if (!is_dir(dirname($f))) { @mkdir(dirname($f), 0775, true); }
+    cam_schreibe_unteilbar($f, json_encode($x));
+    return $x;
+}
+
+/** Anteil der letzten 48 Stunden, in dem die Kamera geantwortet hat, aus den gemerkten Wechseln; null ohne Messung. */
+function cam_verfuegbarkeit_48h($id)
+{
+    $b = cam_betrieb($id);
+    $takt = max(0, (int) cam_config()['pruef_minuten']);
+    $w = isset($b['wechsel']) && is_array($b['wechsel']) ? array_values(array_filter($b['wechsel'], function ($x) { return is_array($x) && count($x) === 2; })) : array();
+    $geprueft = strtotime((string) $b['geprueft']);
+    if ($takt === 0 || !$w || $geprueft === false) { return null; }
+    $jetzt = time();
+    $ende = abs($jetzt - $geprueft) <= 3 * $takt * 60 ? $jetzt : min($jetzt, $geprueft);
+    $von = max($jetzt - 172800, (int) $w[0][0]);
+    if ($ende - $von < 600) { return null; }
+    $da = 0;
+    foreach ($w as $i => $x) {
+        if ((int) $x[1] === 1) { $da += max(0, min($ende, isset($w[$i + 1]) ? (int) $w[$i + 1][0] : $ende) - max($von, (int) $x[0])); }
+    }
+    return array('prozent' => floor(1000 * $da / ($ende - $von)) / 10, 'stunden' => max(1, (int) round(($ende - $von) / 3600)));
+}
+
+/** Je Kamera die neueste Aufnahme jeder Art auf dem Weg der Oberflaeche suchen: array(gefundene, nicht lesbare Namen). */
+function cam_medien_pruefen()
+{
+    $gut = 0;
+    $schlecht = array();
+    foreach (cam_kameras() as $id) {
+        foreach (array('bild' => array('bilder', '/*.jpg'), 'serie' => array('clips', '/*/[0-9][0-9][0-9].jpg'), 'zeitraffer' => array('timelapse', '/*.jpg')) as $art => $wo) {
+            foreach (array_reverse(glob(cam_ordner($id, $wo[0]) . $wo[1]) ?: array()) as $f) {
+                $name = basename($art === 'serie' ? dirname($f) : $f);
+                if (!cam_archivname($art, $name)) { continue; }
+                $g = cam_archivdatei($art, $name, (int) basename($f), $id);
+                if ($g !== '' && @file_get_contents($g, false, null, 0, 2) === "\xff\xd8") { $gut++; } else { $schlecht[] = $wo[0] . cam_sx($id) . '/' . $name . ($art === 'serie' ? '/' . basename($f) : ''); }
+                break;
+            }
+        }
+    }
+    return array($gut, $schlecht);
+}
+
+function cam_zeitraffer_fertig($id, $tag, $soll_min)
+{
+    $f = cam_ordner($id, 'timelapse') . '/' . $tag . '.jpg';
+    clearstatcache(true, $f);
+    $soll = strtotime($tag . sprintf(' %02d:%02d:00', intdiv($soll_min, 60), $soll_min % 60));
+    return is_file($f) && ((int) @filemtime($f) >= (int) $soll || cam_zeitraffer_versuche($id, $tag)[2] === (int) $soll_min);
+}
+
+/** Versuche des Tages: array(Anzahl, Zeitpunkt des letzten, Sollminute eines gelungenen oder -1). Mit $neu wird gesetzt. */
+function cam_zeitraffer_versuche($id, $tag, $neu = null, $gelungen = -1)
+{
+    $f = cam_paths()['tmp'] . '/timelapse_am' . cam_sx($id) . '.txt';
+    if ($neu !== null) {
+        @file_put_contents($f, $tag . ' ' . (int) $neu . ' ' . time() . ' ' . (int) $gelungen, LOCK_EX);
+        return array((int) $neu, time(), (int) $gelungen);
+    }
+    $t = is_file($f) ? explode(' ', trim((string) @file_get_contents($f))) : array('');
+    if ($t[0] !== $tag) { return array(0, 0, -1); }
+    return array(isset($t[1]) ? (int) $t[1] : 1, isset($t[2]) ? (int) $t[2] : 0, isset($t[3]) ? (int) $t[3] : -1);
+}
+
 /** Wo das Zeitraffer-Video einer Kamera liegt: im Archiv, Ordner timelapse<n>. */
 function cam_zeitraffer_pfad($id)
 {
@@ -7016,6 +7399,49 @@ function cam_zeitraffer_pfad($id)
 }
 
 /** Das Zeitraffer-Video fuer cam.php?video=1 - der Pfad, wenn es eines gibt, sonst ''. */
+function cam_datei_ausliefern($f, $typ, $cache)
+{
+    clearstatcache(true, $f);
+    $h = is_string($f) && $f !== '' ? @fopen($f, 'rb') : false;
+    if ($h === false) { return false; }
+    $gross = (int) fstat($h)['size'];
+    $von = 0;
+    $bis = $gross - 1;
+    header('Content-Type: ' . $typ);
+    header('Cache-Control: ' . $cache);
+    header('X-Content-Type-Options: nosniff');
+    header('Accept-Ranges: bytes');
+    $r = isset($_SERVER['HTTP_RANGE']) && is_string($_SERVER['HTTP_RANGE']) && !isset($_SERVER['HTTP_IF_RANGE']) ? trim($_SERVER['HTTP_RANGE']) : '';
+    if (preg_match('/^bytes=(\d{0,15})-(\d{0,15})\z/', $r, $m) === 1 && ($m[1] !== '' || $m[2] !== '') && ($m[1] === '' || $m[2] === '' || (int) $m[2] >= (int) $m[1])) {
+        if ($m[1] === '') {
+            $von = (int) $m[2] === 0 ? $gross : max(0, $gross - (int) $m[2]);
+        } else {
+            $von = (int) $m[1];
+            if ($m[2] !== '') { $bis = min($bis, (int) $m[2]); }
+        }
+        if ($von > $bis) {
+            fclose($h);
+            http_response_code(416);
+            header('Content-Range: bytes */' . $gross);
+            header('Content-Length: 0');
+            return true;
+        }
+        http_response_code(206);
+        header('Content-Range: bytes ' . $von . '-' . $bis . '/' . $gross);
+    }
+    header('Content-Length: ' . ($bis - $von + 1));
+    while (ob_get_level() > 0) { @ob_end_clean(); }
+    fseek($h, $von);
+    for ($rest = $bis - $von + 1; $rest > 0 && !feof($h) && !connection_aborted(); $rest -= strlen($s)) {
+        $s = (string) fread($h, min(65536, $rest));
+        if ($s === '') { break; }
+        echo $s;
+        flush();
+    }
+    fclose($h);
+    return true;
+}
+
 function cam_zeitraffer_video($id)
 {
     $f = cam_zeitraffer_pfad($id);
@@ -7035,7 +7461,7 @@ function cam_livebild_reste()
     $n = 0;
     foreach (glob(cam_paths()['datadir'] . '/livebild.*.ffconcat') ?: array() as $f) {
         $m = (int) @filemtime($f);
-        if ($m > 0 && (time() - $m) > 900 && @unlink($f)) {
+        if ($m > 0 && abs(time() - $m) > 900 && @unlink($f)) {
             $n++;
         }
     }
@@ -7063,7 +7489,7 @@ function cam_ansicht_sys($id)
     foreach (array('GET_MODEL', 'GET_FIRMWARE_VERSION', 'GET_MAC',
                    'VIDEO_RESOLUTION', 'CHANNEL_ENABLE') as $ac_b) {
         list($ac_a, $ac_c, $ac_e2) = cam_system($ac_b, $id);
-        $ac_t = $ac_a === false ? ('FEHLER: ' . $ac_e2) : trim(cam_maske((string) $ac_a));
+        $ac_t = $ac_a === false ? ('FEHLER: ' . $ac_e2) : trim(cam_geheim_tilgen(cam_maske((string) $ac_a)));
         if (strlen($ac_t) > 400) { $ac_t = substr($ac_t, 0, 400) . ' …'; }
         $o .= sprintf("%-22s HTTP %-4d %s\n", $ac_b, $ac_c, str_replace(array("\r", "\n"), ' ', $ac_t));
     }
@@ -7092,7 +7518,7 @@ function cam_ansicht_diag($id)
     foreach (cam_diag($id) as $z) {
         $o .= sprintf("%-4s HTTP %-4s %5s ms  %-9s %-42s %s\n",
             $z['ok'] ? 'OK' : '--', $z['http'], $z['ms'], $z['auth'],
-            substr($z['befehl'], 0, 42), $z['antwort']);
+            substr(cam_maske($z['befehl']), 0, 42), str_replace(array("\r", "\n"), ' ', cam_geheim_tilgen(cam_maske($z['antwort']))));
     }
     $o .= "\nEine Zeile mit OK zeigt den Weg, der funktioniert - er wird automatisch gemerkt.\n";
     return $o;

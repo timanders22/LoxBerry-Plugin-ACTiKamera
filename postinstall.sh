@@ -25,6 +25,9 @@ BASE="${ARGV5:-$LBHOMEDIR}"
 # /data/plugins/<ordner>.archiv, postupgrade.sh /log/plugins/<ordner>, und die
 # Deinstallation loeschte /config/plugins/<ordner>.backup.json (in WSL
 # gemessen, Pruefung-ACTiKamera-1.9.22, Faelle W1-W5).
+case "$PFOLDER" in
+    ''|.|..|*/*) echo "<FAIL> Unzulaessiger Ordnername '$PFOLDER' - nichts getan."; exit 2 ;;
+esac
 ac_wurzel_suchen() {
     ac_v=$(cd "$(dirname "$(readlink -f "$0")")" 2>/dev/null && pwd)
     ac_i=0
@@ -37,7 +40,7 @@ ac_wurzel_suchen() {
     done
     return 1
 }
-if [ -z "$BASE" ] || [ ! -d "$BASE/config/plugins" ] || [ ! -d "$BASE/data/plugins" ]; then
+if [ -z "$BASE" ] || [ ! -d "$BASE/config/plugins" ] || [ ! -d "$BASE/data/plugins" ] || [ ! -f "$BASE/config/system/general.json" ]; then
     BASE=$(ac_wurzel_suchen) || BASE=""
 fi
 if [ -z "$BASE" ]; then

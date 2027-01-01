@@ -151,6 +151,7 @@ if (cam_bruecke_laden()) {
  * Lebenszeichen. Ueber MQTT geht je Lauf zaehler und je Kamera OK und
  * ERREICHBAR (cam_mqtt_lebenszeichen(), E-E7) - nie retained. */
 cam_herzschlag();
+foreach (cam_kameras() as $ac_id) { cam_pause_rest($ac_id); cam_push_active($ac_id); }     // Merker aus der Zukunft verwerfen
 cam_mqtt_lebenszeichen();
 meld_glocke(null, $p['datadir'], $p['lbhome'] . '/libs/phplib/loxberry_log.php');     // was der Webserver nicht annahm
 
@@ -175,15 +176,20 @@ function cam_faellig($merkerdatei, $soll_min, $jetzt_min, $heute)
 }
 
 /* ---------------- Zeitraffer ---------------- */
-if (!empty($ac_lauf_cfg['timelapse']) && preg_match('/^\d{1,2}:\d{2}$/', (string) $ac_lauf_cfg['timelapse_time'])) {
+if (!empty($ac_lauf_cfg['timelapse']) && preg_match('/^\d{1,2}:\d{2}\z/', (string) $ac_lauf_cfg['timelapse_time'])) {
     $t = array_map('intval', explode(':', (string) $ac_lauf_cfg['timelapse_time']));
     $soll_min = min(23, $t[0]) * 60 + min(59, $t[1]);
-    /* Je Kamera ein eigener Merker: faellt eine Kamera aus, soll die andere
-       ihr Zeitrafferbild trotzdem bekommen. */
+    /* Je Kamera: fertig ist der Tag, wenn sein Bild da ist (der Merker unter /tmp geht beim Neustart verloren und
+       liesse das Mittagsbild nachts ueberschreiben). Antwortet die Kamera nicht, wird alle zehn Minuten wiederholt. */
     foreach (cam_kameras() as $ac_id) {
-        if (cam_faellig($p['tmp'] . '/timelapse_am' . cam_sx($ac_id) . '.txt',
-                        $soll_min, $jetzt_min, $heute)) {
-            cam_timelapse($ac_id);
+        if ($jetzt_min < $soll_min || cam_zeitraffer_fertig($ac_id, $heute, $soll_min)) { continue; }
+        list($ac_n, $ac_wann) = cam_zeitraffer_versuche($ac_id, $heute);
+        if ($ac_n >= CAM_ZEITRAFFER_VERSUCHE || ($ac_n > 0 && abs(time() - $ac_wann) < 590)) { continue; }
+        cam_zeitraffer_versuche($ac_id, $heute, $ac_n + 1);
+        if (cam_timelapse($ac_id)[0]) {
+            cam_zeitraffer_versuche($ac_id, $heute, $ac_n + 1, $soll_min);
+        } elseif ($ac_n + 1 >= CAM_ZEITRAFFER_VERSUCHE) {
+            cam_log('Zeitraffer ' . cam_kname($ac_id) . ': heute kein Bild, ' . CAM_ZEITRAFFER_VERSUCHE . ' Versuche ohne Erfolg.');
         }
     }
 }
@@ -223,20 +229,25 @@ cam_livebild_reste();
  * derselben Zustandsdatei - ein eigener Merker unter /tmp waere nach jedem
  * Neustart weg, und die Pruefung liefe dann oefter als eingestellt. */
 $ac_takt = max(0, (int) $ac_lauf_cfg['pruef_minuten']);
-for ($ac_id = 1; $ac_id <= CAM_MAX; $ac_id++) {
+if (!is_dir($p['tmp'])) { @mkdir($p['tmp'], 0775, true); }
+$ac_sperre = @fopen($p['tmp'] . '/pruefung.lock', 'ce');     // langsame Kameras brauchen mehr als eine Minute; der naechste Takt zaehlte sonst doppelt
+$ac_frei = $ac_sperre === false || flock($ac_sperre, LOCK_EX | LOCK_NB);
+for ($ac_id = 1; $ac_frei && $ac_id <= CAM_MAX; $ac_id++) {
     if ($ac_takt === 0 || !in_array($ac_id, cam_kameras(), true)) { cam_betrieb_still($ac_id); continue; }
     $ac_b = cam_betrieb($ac_id);
     $ac_letzte = $ac_b['geprueft'] !== '' ? strtotime((string) $ac_b['geprueft']) : false;
-    if ($ac_letzte === false || (time() - $ac_letzte) >= $ac_takt * 60) {
+    if ($ac_letzte === false || abs(time() - $ac_letzte) >= $ac_takt * 60) {
         cam_erreichbarkeit($ac_id);
     }
 }
+if ($ac_sperre !== false) { fclose($ac_sperre); }
 
 /* ---------------- Abo-Datei des Gateways (M7) ----------------
  * Nur bei eingeschaltetem MQTT und nur, wenn sie fehlt oder ein anderes
  * Praefix traegt. Ein Update raeumt den Konfigordner ab; dieser Takt legt sie
  * wieder an. */
 cam_mqtt_abo_datei(true);
+cam_lade_melden(cam_lade_beanstandungen());
 
 /* ---------------- Zustand nach MQTT ----------------
  * Gesendet wird ausschliesslich, was sich geaendert hat, und alle 30 Minuten

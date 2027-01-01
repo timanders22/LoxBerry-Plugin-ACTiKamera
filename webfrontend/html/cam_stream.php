@@ -36,7 +36,7 @@ if ($ac_ip === '') { $ac_ip = 'unbekannt'; }
 $ac_kam = 1;
 if (isset($_GET['kamera'])) {
     $ac_kroh = ac_get('kamera');
-    if (!preg_match('/^[0-9]{1,2}$/', $ac_kroh)
+    if (!preg_match('/^[0-9]{1,2}\z/', $ac_kroh)
         || (int) $ac_kroh < 1 || (int) $ac_kroh > CAM_MAX
         || !in_array((int) $ac_kroh, cam_kameras(), true)) {
         cam_log('cam_stream.php: abgewiesen, unbekannte Kamera (Aufrufer ' . $ac_ip . ')');
@@ -134,7 +134,7 @@ if ($ac_max > AC_STREAM_MAX) { $ac_max = AC_STREAM_MAX; }
  * Fielen Weg 1 und Weg 2 nacheinander aus, lief ein Aufruf bis zu dreimal so
  * lange wie zugesagt - 2700 statt 900 Sekunden, und jeder offene Strom belegt
  * einen PHP-Arbeitsprozess. Eine Grenze steht genau einmal. */
-define('AC_STREAM_ENDE', time() + $ac_max);
+define('AC_STREAM_ENDE', cam_uhr() + $ac_max);
 
 // Der Strom laeuft, bis der Abrufer die Verbindung schliesst oder die Zeit ablaeuft.
 @set_time_limit(0);
@@ -190,8 +190,8 @@ if ($ac_mjpeg !== '' && function_exists('curl_init')) {
                 $bild = substr($ac_puffer, $a, $e - $a + 2);
                 $ac_puffer = substr($ac_puffer, $e + 2);
 
-                $jetzt = microtime(true);
-                if ($jetzt - $ac_letzte < $ac_mind) { continue; }   // zu dicht - auslassen
+                $jetzt = cam_uhr();
+                if (abs($jetzt - $ac_letzte) < $ac_mind) { continue; }   // zu dicht - auslassen
                 $ac_letzte = $jetzt;
 
                 echo "--" . $ac_grenze . "\r\n";
@@ -203,7 +203,7 @@ if ($ac_mjpeg !== '' && function_exists('curl_init')) {
             }
             if (strlen($ac_puffer) > 4000000) { $ac_puffer = ''; }
 
-            if (connection_aborted() || time() > $ac_bis) {
+            if (connection_aborted() || cam_uhr() > $ac_bis) {
                 return 0;   // beendet den Abruf sauber
             }
             return $laenge;
@@ -298,15 +298,6 @@ define('AC_LEBENSZEICHEN_S', 1);
  * gelesenem Stueck festgehalten (ac_lb_merkmale), gehen also beim Kuerzen
  * nicht verloren. Nichts davon landet auf der Platte oder im Protokoll. */
 define('AC_FEHLERKANAL_MAX', 16384);
-
-/** Sekunden auf einer stetigen Uhr fuer Startfrist und Lebenszeichen:
- *  hrtime() (PHP >= 7.3) springt nicht, wenn die Systemuhr gestellt wird
- *  (NTP am LoxBerry; in der Probe unter WSL endete die Frist mit
- *  microtime() einmal nach 11,4 statt 12 s). */
-function ac_uhr()
-{
-    return function_exists('hrtime') ? hrtime(true) / 1e9 : microtime(true);
-}
 
 /** Erkennungsmuster im Fehlerkanal, in der Rangfolge des Grundes. */
 function ac_rtsp_muster()
@@ -451,12 +442,12 @@ if ($ac_ffmpeg !== '' && $ac_rtsp !== '') {
             $ac_puffer = '';
             $ac_bekommen = 0;
             $ac_bis = AC_STREAM_ENDE;
-            $ac_start = ac_uhr();
+            $ac_start = cam_uhr();
             $ac_frist = $ac_start + AC_RTSP_STARTFRIST_S;
             $ac_zeichen = $ac_start + AC_LEBENSZEICHEN_S;
             $ac_beendet = false;   // ffmpeg endete von selbst, ohne ein Bild
 
-            while (!connection_aborted() && time() < $ac_bis) {
+            while (!connection_aborted() && cam_uhr() < $ac_bis) {
                 ac_fehlerkanal_lesen();
                 $ac_teil = fread($ac_pipes[1], 65536);
                 if ($ac_teil === false || ($ac_teil === '' && feof($ac_pipes[1]))) {
@@ -488,7 +479,7 @@ if ($ac_ffmpeg !== '' && $ac_rtsp !== '') {
                     if (strlen($ac_puffer) > 4000000) { $ac_puffer = ''; }   // Notbremse
                 }
                 if ($ac_bekommen === 0) {
-                    $ac_jetzt = ac_uhr();
+                    $ac_jetzt = cam_uhr();
                     if ($ac_jetzt >= $ac_frist) {
                         break;   // Startfrist abgelaufen
                     }
@@ -502,7 +493,7 @@ if ($ac_ffmpeg !== '' && $ac_rtsp !== '') {
             }
 
             ac_fehlerkanal_lesen();
-            $ac_dauer = (int) round(ac_uhr() - $ac_start);
+            $ac_dauer = (int) round(cam_uhr() - $ac_start);
             ac_livebild_ende();
 
             if ($ac_bekommen > 0) {
@@ -534,8 +525,8 @@ if ($ac_ffmpeg !== '' && $ac_rtsp !== '') {
 $ac_letztes = '';
 $ac_fehler = 0;
 
-while (!connection_aborted() && time() < AC_STREAM_ENDE) {
-    $ac_t0 = microtime(true);
+while (!connection_aborted() && cam_uhr() < AC_STREAM_ENDE) {
+    $ac_t0 = cam_uhr();
     list($ac_body, $ac_weg, $ac_err) = cam_fetch_jpeg($ac_kam);
 
     if ($ac_body === false || $ac_body === '') {
@@ -559,7 +550,7 @@ while (!connection_aborted() && time() < AC_STREAM_ENDE) {
     echo "\r\n";
     flush();
 
-    $ac_rest = $ac_pause - (int) ((microtime(true) - $ac_t0) * 1000000);
+    $ac_rest = $ac_pause - (int) ((cam_uhr() - $ac_t0) * 1000000);
     if ($ac_rest > 0) {
         usleep($ac_rest);
     }

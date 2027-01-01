@@ -77,6 +77,43 @@ function ac_post($name, $vorgabe = '')
     return (isset($_POST[$name]) && is_string($_POST[$name])) ? $_POST[$name] : $vorgabe;
 }
 
+/** Die im Reiter Test gewaehlte Kamera; ohne oder mit unbekannter Angabe die erste. */
+function ac_medien($was, $kamera, $name = '', $nr = 0)
+{
+    return ac_e('index.php?medien=' . $was . ($name !== '' ? '&name=' . rawurlencode($name) : '') . ($nr > 0 ? '&nr=' . $nr : '') . '&kamera=' . (int) $kamera);
+}
+
+/** array(1,2,3,5) als "1-3,5" */
+function ac_laeufe(array $z)
+{
+    sort($z);
+    $aus = array();
+    foreach ($z as $n) {
+        $k = count($aus) - 1;
+        if ($k >= 0 && $aus[$k][1] === $n - 1) { $aus[$k][1] = $n; } else { $aus[] = array($n, $n); }
+    }
+    return implode(',', array_map(function ($p) { return $p[0] === $p[1] ? $p[0] : $p[0] . '-' . $p[1]; }, $aus));
+}
+
+function ac_schild($anlass) { return '<span class="ac-schild ac-f' . cam_schaubild_farbe($anlass) . '">' . ac_e(cam_schaubild_anlass($anlass)) . '</span>'; }
+
+/** Zeitpunkt aus dem Namen: 20270101_225010... -> 01.01.2027 22:50:10 */
+function ac_zeitpunkt($n) { return substr($n, 6, 2) . '.' . substr($n, 4, 2) . '.' . substr($n, 0, 4) . ' ' . substr($n, 9, 2) . ':' . substr($n, 11, 2) . ':' . substr($n, 13, 2); }
+
+function ac_testkamera()
+{
+    $k = isset($_POST['kamera']) ? $_POST['kamera'] : (isset($_GET['kamera']) ? $_GET['kamera'] : '1');
+    return is_string($k) && preg_match('/^[1-9]\z/', $k) === 1 && in_array((int) $k, cam_kameras(), true) ? (int) $k : 1;
+}
+
+/** Kameraauswahl fuer die Knoepfe im Reiter Test; bei einer Kamera nichts. */
+function ac_kamerawahl()
+{
+    $h = '';
+    foreach (cam_kameras() as $id) { $h .= '<option value="' . $id . '"' . ($id === ac_testkamera() ? ' selected' : '') . '>' . ac_e(cam_kname($id)) . '</option>'; }
+    return count(cam_kameras()) < 2 ? '' : '<select data-role="none" name="kamera" aria-label="' . ac_e(cam_t('BILD.KAMERA')) . '">' . $h . '</select>';
+}
+
 /**
  * Ein Satz, der die drei Aufbewahrungsgrenzen gegen den Archivbestand haelt.
  *
@@ -101,6 +138,9 @@ function ac_grenzen()
         $l['alter_tage'] >= 0 ? sprintf(cam_t('TEXT.G_ALTER'), $l['alter_tage'])
                               : cam_t('TEXT.G_KEINE')
     );
+    if ($l['anzahl'] > 0) { $ac_satz .= ' ' . sprintf(cam_t('TEXT.G_ANZAHL_JE'), $l['anzahl'], $l['voll']); }
+    if ($l['fremd']) { $ac_satz .= ' ' . sprintf(cam_t('TEXT.G_FREMD'), ac_e(implode(', ', array_keys($l['fremd']))), array_sum(array_column($l['fremd'], 0)), (int) ceil(array_sum(array_column($l['fremd'], 1)) / 1048576)); }
+    if ($l['film_bytes'] > 0) { $ac_satz .= ' ' . sprintf(cam_t('TEXT.G_FILME'), (int) ceil($l['film_bytes'] / 1048576)); }
     /* Solange nichts gespeichert ist, sind die drei Zahlen Vorschlaege: die
        Bereinigung laesst sie ausdruecklich aus (cam_config_eingerichtet).
        Ohne diesen Satz verspraeche der Reiter eine Aufbewahrung von 90 Tagen,
@@ -193,8 +233,10 @@ if (function_exists('cam_config') && function_exists('cam_token_erzeugen')) {
             $ac_neu = true;
         }
     }
-    if ($ac_neu) {
-        cam_config_save($ac_roh);
+    $ac_kaputt = cam_config_kaputt();
+    if ($ac_neu && cam_config_save($ac_roh) && $ac_kaputt) {
+        cam_log('cam.json war nicht lesbar und liegt jetzt als cam.json.kaputt daneben; die Einstellungen stehen auf den Vorgaben.');
+        $ac_kaputt_satz = cam_t('TEXT.CAM_JSON_KAPUTT');
     }
 }
 
@@ -230,11 +272,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && function_exists('cam_formtoken')) {
  * cam_test(), cam_ansicht_diag(), cam_ansicht_sys(). */
 if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['ansicht']) && is_string($_GET['ansicht'])
     && in_array($_GET['ansicht'], array('test', 'diag', 'sys'), true)) {
-    $ac_ak = 1;
-    if (isset($_GET['kamera']) && is_string($_GET['kamera']) && preg_match('/^[1-4]\z/', $_GET['kamera'])
-        && in_array((int) $_GET['kamera'], cam_kameras(), true)) {
-        $ac_ak = (int) $_GET['kamera'];
-    }
+    $ac_ak = ac_testkamera();
     header('Content-Type: text/plain; charset=utf-8');
     header('Cache-Control: no-store');
     if ($_GET['ansicht'] === 'test') {
@@ -244,6 +282,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['ansicht']) && is_string
         echo cam_ansicht_diag($ac_ak);
     } else {
         echo cam_ansicht_sys($ac_ak);
+    }
+    exit;
+}
+
+/* ---------- Bilder, Serien, Filme und Livebild fuer die Oberflaeche ----------
+ * Angemeldet, deshalb ohne Stromkennwort in der Adresse; cam.php und cam_stream.php verlangen es weiter. */
+if (in_array($_SERVER['REQUEST_METHOD'], array('GET', 'HEAD'), true) && isset($_GET['medien'])) {
+    $ac_ma = is_string($_GET['medien']) ? $_GET['medien'] : '';
+    $ac_mk = ac_testkamera();
+    $ac_mn = isset($_GET['name']) && is_string($_GET['name']) ? $_GET['name'] : '';
+    $ac_mf = '';
+    if (!isset($_GET['kamera']) || $_GET['kamera'] === (string) $ac_mk) {
+        if ($ac_ma === 'live') {
+            if ($_SERVER['REQUEST_METHOD'] === 'HEAD') { header('Content-Type: multipart/x-mixed-replace'); exit; }
+            $_GET = array('kamera' => (string) $ac_mk, 't' => trim((string) cam_config()['stream_token']), 'sec' => '120');
+            unset($_SERVER['HTTP_X_TOKEN']);
+            require dirname($ac_cand) . '/cam_stream.php';
+            exit;
+        } elseif ($ac_ma === 'letztes') {
+            $ac_mf = is_file(cam_letztesbild_archiv($ac_mk)) ? cam_letztesbild_archiv($ac_mk) : cam_letztesbild_web($ac_mk);
+        } elseif ($ac_ma === 'video') {
+            $ac_mf = cam_zeitraffer_video($ac_mk);
+        } elseif (in_array($ac_ma, array('bild', 'serie', 'zeitraffer'), true)) {
+            $ac_mf = cam_archivdatei($ac_ma, $ac_mn, isset($_GET['nr']) && is_string($_GET['nr']) ? (int) $_GET['nr'] : 0, $ac_mk);
+        }
+    }
+    if ($ac_mf === '' || !is_file($ac_mf)
+        || !cam_datei_ausliefern($ac_mf, $ac_ma === 'video' ? 'video/mp4' : 'image/jpeg', $ac_ma === 'letztes' ? 'no-store' : ($ac_ma === 'video' ? 'private, no-cache' : 'private, max-age=86400'))) {
+        header('HTTP/1.1 404 Not Found');
+        header('Content-Type: text/plain; charset=utf-8');
+        echo cam_t('TEXT.MEDIUM_FEHLT') . "\n";
     }
     exit;
 }
@@ -325,7 +394,7 @@ if (isset($_GET['form']) && preg_match($ac_muster, 'tab-' . $_GET['form'])) {
  * ================================================================== */
 // ---------- Loxone-Vorlage herunterladen ----------
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['download'])) {
-    $ac_host = isset($_SERVER['HTTP_HOST']) ? preg_replace('/[^A-Za-z0-9\.\-:]/', '', $_SERVER['HTTP_HOST']) : '';
+    $ac_host = cam_host();
     /* Zwei Bauformen, ein Handler: der Wert des Knopfes entscheidet.
        Zwei getrennte Handler waeren zwei Stellen, die man mitpflegen muss. */
     /* Seit 1.9.32: xml_out = Brueckenvorlage VQ_actikamera.xml (UDP-Eingang des
@@ -366,6 +435,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['neuestoken'])
     $ac_tab = 'tab-loxone';
 }
 
+/* Lade-Beanstandungen: angezeigte Werte uebernehmen (Regeln/05) - nur mit Haken, geschrieben ohne "Dateiwert behalten". */
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && sicherung_lade_eingang($_POST) !== '') {
+    $ac_lb = cam_lade_b(false);
+    $ac_ld = cam_lade_roh();
+    if (sicherung_lade_eingang($_POST) !== 'ja') {
+        $ac_err = ac_e(sicherung_t('K_LADE_HAKEN_FEHLT', $ac_lb));
+    } elseif ($ac_ld !== null) {
+        list($ac_lneu, $ac_lun, $ac_lgl) = cam_lade_uebernehmen($ac_ld);
+        if ($ac_lun && !cam_config_save($ac_lneu, true, false)) {
+            $ac_err = ac_e(sicherung_t('K_SCHREIBFEHLER', $ac_lb));
+        } elseif ($ac_lun) {
+            cam_log('Lade-Beanstandungen: angezeigte Werte uebernommen: ' . implode(', ', array_map('sicherung_name', $ac_lun)));
+            $ac_note = sprintf(ac_e(sicherung_t('K_LADE_UEBERNOMMEN', $ac_lb)), ac_e(implode(', ', $ac_lun)));
+        }
+        if ($ac_lgl) { $ac_err = trim($ac_err . ' ' . sprintf(ac_e(cam_t('TEXT.LADE_GLEICH')), ac_e(implode(', ', $ac_lgl)))); }
+    }
+}
+
 /* Protokoll leeren (A3, seit 1.9.32): cam.log UND cron.err auf 0 Byte, nie
    loeschen - mit Rueckmeldung "geleert" bzw. "nicht geleert". */
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['clearlog'])) {
@@ -380,18 +467,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['clearlog'])) {
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['shotnow']) && function_exists('cam_snapshot')) {
-    list($ac_ok, $ac_info) = cam_snapshot('test');
-    $ac_note = sprintf(cam_t($ac_ok ? 'TEXT.M_BILD_OK' : 'TEXT.M_BILD_FEHL'), ac_e($ac_info));
+    list($ac_ok, $ac_info) = cam_snapshot('test', ac_testkamera());
+    $ac_note = sprintf(cam_t($ac_ok ? 'TEXT.M_BILD_OK' : 'TEXT.M_BILD_FEHL'), ac_e((count(cam_kameras()) > 1 ? cam_kname(ac_testkamera()) . ', ' : '') . $ac_info));
     $ac_note_rot = !$ac_ok;
     $ac_tab = 'tab-test';
+    $ac_kwahl = ac_testkamera();
 }
 /* Test-Push als Formular (A4, seit 1.9.32; Bauart Ferien 1.2.29): bis 1.9.31
    ein Link cam.php?ptest=1&token=... - das Token stand im Verlauf, und F5
    loeste erneut aus. cam_testpush() setzt den Merker und sendet sofort. */
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['ptestnow'])) {
     $ac_pt = cam_testpush('knopf');
-    $ac_note = cam_t($ac_pt['ok'] ? 'TEXT.M_PTEST_OK' : 'TEXT.M_PTEST_FEHL');
-    $ac_note_rot = !$ac_pt['ok'];
+    $ac_ptc = cam_config();
+    $ac_ptweg = !empty($ac_ptc['mqtt_enabled']) || cam_endpunkt_ein($ac_ptc);
+    $ac_note = cam_t(!$ac_pt['ok'] ? 'TEXT.M_PTEST_FEHL' : ($ac_ptweg ? 'TEXT.M_PTEST_OK' : 'TEXT.M_PTEST_OHNE_WEG'));
+    $ac_note_rot = !$ac_pt['ok'] || !$ac_ptweg;
     $ac_tab = 'tab-test';
 }
 /* Der HTTP-Lesezweig fuer Loxone (seit 1.9.32, E-E12): eigenes Formular im
@@ -400,18 +490,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['ptestnow'])) {
 /* 1.9.48: Testmeldung an SignalBot (Knopf unter den Sprachansagen) - wie die Testansage darunter. */
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['meld_test'])) {
     list($ac_at, $ac_ag) = cam_meld_test();
-    if ($ac_at) { $ac_saved = true; $ac_note = cam_t('SIGNALMELDUNG.T_OK'); } else { $ac_err = $ac_ag; }
+    if ($ac_at) { $ac_saved = true; $ac_note = cam_t('SIGNALMELDUNG.T_OK'); } else { $ac_err = ac_e($ac_ag); }
     $ac_tab = 'tab-settings';
 }
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['ansage_test'])) {
     list($ac_at, $ac_ag) = cam_ansage_test();
-    if ($ac_at) { $ac_saved = true; $ac_note = cam_t('ANSAGEPLUGIN.M_TEST_OK'); } else { $ac_err = cam_t('ANSAGEPLUGIN.M_TEST_FEHL') . ' ' . $ac_ag; }
+    if ($ac_at) { $ac_saved = true; $ac_note = cam_t('ANSAGEPLUGIN.M_TEST_OK'); } else { $ac_err = cam_t('ANSAGEPLUGIN.M_TEST_FEHL') . ' ' . ac_e($ac_ag); }
     $ac_tab = 'tab-settings';
 }
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['ansage_speichern'])) {
     list($ac_ao, $ac_af, $ac_ah) = cam_ansage_post($_POST);
-    if ($ac_af) { $ac_err = implode(' ', $ac_af); }
-    elseif ($ac_ao) { $ac_saved = true; $ac_note = trim(cam_t('ANSAGEPLUGIN.M_OK') . ' ' . implode(' ', $ac_ah)); }
+    if ($ac_af) { $ac_err = ac_e(implode(' ', $ac_af)); }
+    elseif ($ac_ao) { $ac_saved = true; $ac_note = trim(cam_t('ANSAGEPLUGIN.M_OK') . ' ' . ac_e(implode(' ', $ac_ah))); }
     else { $ac_err = cam_t('ANSAGEPLUGIN.M_FEHL'); }
     $ac_tab = 'tab-settings';
 }
@@ -468,10 +558,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['rtsppruefen']) && fun
     $ac_tab = 'tab-test';
 }
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['timelapsenow']) && function_exists('cam_timelapse')) {
-    list($ac_ok, $ac_info) = cam_timelapse();
-    $ac_note = sprintf(cam_t($ac_ok ? 'TEXT.M_ZEITRAFFER_OK' : 'TEXT.M_BILD_FEHL'), ac_e($ac_info));
+    list($ac_ok, $ac_info) = cam_timelapse(ac_testkamera());
+    $ac_note = sprintf(cam_t($ac_ok ? 'TEXT.M_ZEITRAFFER_OK' : 'TEXT.M_BILD_FEHL'), ac_e((count(cam_kameras()) > 1 ? cam_kname(ac_testkamera()) . ', ' : '') . $ac_info));
     $ac_note_rot = !$ac_ok;
     $ac_tab = 'tab-test';
+    $ac_kwahl = ac_testkamera();
 }
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['cleanupnow']) && function_exists('cam_cleanup')) {
     /* Eine Zahl ohne ihren Grund ist keine Auskunft: hat der Lauf nichts
@@ -822,7 +913,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['cam_zurueck'])) {
     $ac_sb = cam_sicherung_beschreibung();
     list($ac_sroh, $ac_sr) = sicherung_eingang($ac_sb, $_POST, $_FILES, 'cam_sicherung');
     if ($ac_sr === null) {
-        $ac_sb['speichern'] = function ($neu) { return cam_config_save($neu); };
+        $ac_sb['speichern'] = function ($neu) { return cam_config_save($neu, true, false); };
         $ac_sb['zweitschrift'] = function () {
             $p = cam_paths();
             return array($p['config'], $p['backup']);
@@ -881,7 +972,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && function_exists('cam_einmal_schreib
     if (cam_einmal_schreiben(array('saved' => $ac_saved, 'note' => $ac_note,
                                    'note_rot' => $ac_note_rot, 'err' => $ac_err,
                                    'eingaben' => $ac_eingaben))) {
-        header('Location: index.php?form=' . substr($ac_tab, 4), true, 303);
+        header('Location: index.php?form=' . substr($ac_tab, 4) . (isset($ac_kwahl) && $ac_kwahl > 1 ? '&kamera=' . $ac_kwahl : ''), true, 303);
         exit;
     }
     // Ohne Umleitung (Meldung nicht ablegbar): die Eingaben gleich zeigen.
@@ -908,6 +999,7 @@ $ac_cfg = function_exists('cam_config') ? cam_config() : array();
 if (!is_array($ac_cfg)) { $ac_cfg = array(); }
 $ac_notify = is_array($ac_cfg['notify']) ? $ac_cfg['notify'] : array();
 $ac_notify += array('push' => 1, 'push_minutes' => 2);
+if (isset($ac_kaputt_satz)) { $ac_err = trim($ac_err . ' ' . $ac_kaputt_satz); }
 $ac_st = function_exists('cam_state') ? cam_state() : array();
 $ac_paths = function_exists('cam_paths') ? cam_paths() : array();
 
@@ -915,8 +1007,7 @@ $ac_loglines = array();
 if (is_file($ac_logfile)) {
     $ac_loglines = array_slice(array_reverse(file($ac_logfile, FILE_IGNORE_NEW_LINES) ?: array()), 0, 300);
 }
-$ac_host = (isset($_SERVER['HTTP_HOST']) && $_SERVER['HTTP_HOST'] !== '')
-           ? $_SERVER['HTTP_HOST'] : 'loxberry';
+$ac_host = cam_host();
 $ac_token = isset($ac_cfg['aktionstoken']) ? (string) $ac_cfg['aktionstoken'] : '';
 
 /* Ist ein Token fuer den Bildstrom hinterlegt, gilt es fuer JEDE Adresse, die
@@ -1065,6 +1156,29 @@ if ($ac_rahmen) {
 .acw .sm-gal figure { margin: 0; width: 190px; }
 .acw .sm-gal img { width: 100%; border-radius: 6px; border: 1px solid #ccc; }
 .acw .sm-gal figcaption { font-size: 0.78em; color: #666; word-break: break-all; }
+.acw .ac-filter { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end; margin: 10px 0 4px; }
+.acw .ac-filter label { margin: 0; flex: 0 1 190px; }
+.acw .ac-breit { overflow-x: auto; }
+.acw .ac-nw { white-space: nowrap; }
+.acw .ac-film { width: 100%; max-width: 640px; aspect-ratio: 16 / 9; background: #111; border-radius: 6px; display: block; }
+.acw .ac-schild { display: inline-block; border: 1px solid #bbb; border-radius: 10px; padding: 0 8px 0 6px; font-size: 0.95em; line-height: 1.5; white-space: nowrap; background: #fff; color: #333; }
+.acw .ac-schild::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; background: var(--ac-f, #888); }
+.acw .ac-f0 { --ac-f: #257de0; } .acw .ac-f1 { --ac-f: #f47230; } .acw .ac-f2 { --ac-f: #00b894; }
+.acw .ac-f3 { --ac-f: #f2a600; } .acw .ac-f4 { --ac-f: #ee7fac; } .acw .ac-f5 { --ac-f: #008a17; }
+.acw #ac-medien { border: 0; border-radius: 10px; padding: 12px; background: #1c1f22; color: #eee; width: min(1200px, 96vw); max-width: none; max-height: 96vh; box-sizing: border-box; text-shadow: none; }
+.acw #ac-medien::backdrop { background: rgba(0, 0, 0, .7); }
+.acw #ac-medien [hidden] { display: none !important; }
+.acw #ac-medien .ac-m-kopf, .acw #ac-medien .ac-m-leiste { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.acw #ac-medien .ac-m-kopf { flex-wrap: nowrap; }
+.acw #ac-medien .ac-m-kopf [data-m=zu] { margin-left: auto; font-size: 1.3em; line-height: 1; }
+.acw #ac-medien .ac-m-bild { margin: 10px 0; min-height: 120px; display: flex; align-items: center; justify-content: center; }
+.acw #ac-medien .ac-m-bild img { max-width: 100%; max-height: calc(96vh - 190px); object-fit: contain; touch-action: pan-y pinch-zoom; }
+.acw #ac-medien .ac-m-leiste { justify-content: space-between; margin-top: 8px; }
+.acw #ac-medien [data-m=schieber] { flex: 1 1 60px; min-width: 0; }
+.acw #ac-medien button { background: #3a4147; color: #fff; border: 0; border-radius: 8px; padding: 9px 14px; min-height: 40px; cursor: pointer; }
+.acw #ac-medien button:hover, .acw #ac-medien button:focus-visible { background: #55606a; outline: 2px solid #9ccb5c; }
+.acw #ac-medien button:disabled { opacity: .35; cursor: default; }
+.acw #ac-medien a { color: #b9e07f; }
 
 /* Nachgetragene Definitionen (CSS-Luecken-Durchgang 13.08.2026):
    benutzt, aber nie definiert - wortgleich aus der Hausstandard-Vorlage
@@ -1100,6 +1214,10 @@ if ($ac_rahmen) {
     padding-top: 10px; border-top: 1px solid #e0e0e0; }
 .acw .sm-schritte { margin: 6px 0 0 18px; padding: 0; }
 .acw .sm-schritte li { margin: 3px 0; }
+body.theme-glass .acw .sm-small, body.theme-glass .acw .sm-hint, body.theme-glass .acw .sm-legende, body.theme-glass .acw figcaption { color: rgba(255, 255, 255, .7); }
+body.theme-glass .acw .sm-tbl th, body.theme-glass .acw .sm-mono, body.theme-glass .acw .sm-hinweis, body.theme-glass .acw .sm-warnung, body.theme-glass .acw .sm-alert,
+body.theme-glass .acw .sm-hinweis :not(a):not(.sm-btn), body.theme-glass .acw .sm-warnung :not(a):not(.sm-btn), body.theme-glass .acw .sm-alert :not(a):not(.sm-btn),
+body.theme-glass .acw input:not([type=range]), body.theme-glass .acw select, body.theme-glass .acw textarea { color: #333 !important; }
 
 </style>
 <div class="acw">
@@ -1117,6 +1235,11 @@ if ($ac_rahmen) {
         erschien gruen, und in der englischen Fassung ausnahmslos jede. */ ?>
 <?php if ($ac_err !== '') { ?><div class="sm-alert sm-err"><?= $ac_err ?></div><?php } ?>
 <?php if ($ac_note !== '') { ?><div class="sm-alert <?= $ac_note_rot ? 'sm-err' : 'sm-ok' ?>"><?= $ac_note ?></div><?php } ?>
+<?php
+$ac_lade = cam_lade_beanstandungen();
+cam_lade_melden($ac_lade);
+echo sicherung_lade_kasten(cam_lade_b(), $ac_lade, '<input data-role="none" type="hidden" name="formtoken" value="' . ac_e(cam_formtoken()) . '"><input data-role="none" type="hidden" name="activetab" value="' . ac_e($ac_tab) . '">');
+?>
 <?php if (trim((string) $ac_cfg['user']) === '' && (string) $ac_cfg['pass'] !== '' && trim((string) $ac_cfg['snapurl']) === '') { ?>
 <div class="sm-alert sm-err"><b><?php echo cam_t('TEXT.DER_BENUTZERNAME_IST_LEER'); ?></b><?php echo cam_t('TEXT.EIN_PASSWORT_IST_ABER_HINTERLEGT_D'); ?> <span class="sm-mono"><?php echo cam_t('TEXT.ERROR_NOT_AUTHORIZED'); ?></span> <?php echo cam_t('TEXT.HTTP_401_BITTE_DEN_BENUTZERNAMEN_E'); ?></div>
 <?php } ?>
@@ -1197,8 +1320,10 @@ $ac_notify['push_minutes'] = cam_eingabe('push_minutes', $ac_notify['push_minute
    Alle eingerichteten, dazu EIN leerer Platz - ohne den liesse sich nie eine
    zweite Kamera anlegen. Mehr als CAM_MAX gibt es nicht. */
 $ac_zeigen = cam_kameras();
-if (count($ac_zeigen) < CAM_MAX) {
-    $ac_zeigen[] = max($ac_zeigen) + 1;
+$ac_frei = array_diff(range(1, CAM_MAX), $ac_zeigen);
+if ($ac_frei) {
+    $ac_zeigen[] = min($ac_frei);
+    sort($ac_zeigen);
 }
 foreach ($ac_zeigen as $ac_i):
     $ac_s = $ac_i > 1 ? (string) $ac_i : '';
@@ -1668,7 +1793,7 @@ list($ac_bli, $ac_blf) = cam_bruecke_liste();
 <tr><td><span class="sm-mono">ACTI_TestPush</span></td><td><span class="sm-mono"><?= ac_e(cam_mqtt_praefix($ac_cfg)) ?>/befehl/testpush 1</span></td>
     <td><?php echo cam_t('BEFEHL.K_TESTPUSH'); ?></td></tr>
 </table>
-<div class="sm-small"><?= sprintf(cam_t('BEFEHL.S_AUSGANG'), '<span class="sm-mono">/dev/udp/' . ac_e(preg_replace('/:\d+$/', '', $ac_host)) . '/' . (int) max(1, (int) cam_mqtt_zustand_pruefen()['udpport'] ?: 11884) . '</span>') ?></div>
+<div class="sm-small"><?= sprintf(cam_t('BEFEHL.S_AUSGANG'), '<span class="sm-mono">/dev/udp/' . ac_e(preg_replace('/:\d+\z/', '', $ac_host)) . '/' . (int) max(1, (int) cam_mqtt_zustand_pruefen()['udpport'] ?: 11884) . '</span>') ?></div>
 <div class="sm-small"><b><?php echo cam_t('TEXT.AUS_DER_PRAXIS'); ?></b> <?php echo cam_t('TEXT.ZWISCHEN_KLINGELSIGNAL_UND_BILD_GE'); ?></div>
 <div class="sm-knopfreihe">
 <form action="index.php" method="post" style="margin:0;">
@@ -1983,70 +2108,103 @@ foreach (cam_felder() as $ac_fn => $ac_fd) {
 <div class="sm-pane<?= $ac_tab === 'tab-shots' ? ' sm-active' : '' ?>" id="tab-shots">
 <h2><?php echo cam_t('TEXT.LETZTE_AUFNAHMEN'); ?></h2>
 <?php
-/* Ist ein Token fuer den Bildstrom hinterlegt, tragen auch die Archivadressen
-   es mit - sonst wiese der eigene Endpunkt die eigene Galerie ab. $ac_bt wird
-   einmal oben gesetzt, gleich nach dem Aktionstoken. */
-$ac_dir = function_exists('cam_datadir') ? cam_datadir() : '';
+$ac_dir = cam_datadir();
+$ac_stufen = array(12, 48, 200);     // jede Kachel laedt die volle Datei, deshalb ab Werk zwoelf
+$ac_zeige = isset($_GET['zeige']) && is_string($_GET['zeige']) && in_array((int) $_GET['zeige'], $ac_stufen, true) ? (int) $_GET['zeige'] : 12;
+$ac_archiv = array();
+$ac_anlaesse = cam_schaubild_anlaesse();
+foreach (cam_kameras() as $ac_id) {
+    $ac_archiv[$ac_id] = array(array_map('basename', glob(cam_ordner($ac_id, 'bilder') . '/*.jpg') ?: array()), array_map('basename', glob(cam_ordner($ac_id, 'clips') . '/*', GLOB_ONLYDIR) ?: array()));
+    foreach (array_merge($ac_archiv[$ac_id][0], $ac_archiv[$ac_id][1]) as $ac_n) {
+        if (count($ac_anlaesse) < 40 && preg_match('/^\d{8}_\d{6}(?:-\d{3})?_([a-z0-9]*)(?:\.jpg)?\z/i', $ac_n, $ac_mm) === 1 && $ac_mm[1] !== '') {
+            $ac_anlaesse += array(strtolower($ac_mm[1]) => strtolower($ac_mm[1]));
+        }
+    }
+}
+$ac_fa = isset($_GET['anlass']) && is_string($_GET['anlass']) && $ac_tab === 'tab-shots' && isset($ac_anlaesse[$_GET['anlass']]) ? (string) $_GET['anlass'] : '';
+$ac_fk = isset($_GET['kamera']) && is_string($_GET['kamera']) && $ac_tab === 'tab-shots' && isset($ac_archiv[(int) $_GET['kamera']]) ? (int) $_GET['kamera'] : 0;
+$ac_passt = function ($n) use ($ac_fa) { return $ac_fa === '' || preg_match('/^\d{8}_\d{6}(?:-\d{3})?_' . $ac_fa . '(?:\.jpg)?\z/i', $n) === 1; };
 ?>
 <div class="sm-small" style="margin-bottom:8px;"><?php echo cam_t('TEXT.TAGE_ABLAGE'); ?> <span class="sm-mono"><?= ac_e($ac_dir) ?></span><br>
 <?= ac_grenzen() ?></div>
+<form method="get" data-ajax="false" class="ac-filter">
+<input data-role="none" type="hidden" name="form" value="shots">
+<label><?php echo cam_t('MEDIEN.ANLASS'); ?> <select data-role="none" name="anlass"><option value=""><?php echo cam_t('MEDIEN.ALLE'); ?></option>
+<?php foreach ($ac_anlaesse as $ac_w => $ac_n) { ?><option value="<?= ac_e($ac_w) ?>"<?= $ac_fa === (string) $ac_w ? ' selected' : '' ?>><?= ac_e($ac_n) ?></option><?php } ?></select></label>
+<?php if (count($ac_archiv) > 1) { ?><label><?php echo cam_t('BILD.KAMERA'); ?> <select data-role="none" name="kamera"><option value=""><?php echo cam_t('MEDIEN.ALLE'); ?></option>
+<?php foreach (array_keys($ac_archiv) as $ac_id) { ?><option value="<?= (int) $ac_id ?>"<?= $ac_fk === $ac_id ? ' selected' : '' ?>><?= ac_e(cam_kname($ac_id)) ?></option><?php } ?></select></label><?php } ?>
+<label><?php echo cam_t('MEDIEN.HOECHSTENS'); ?> <select data-role="none" name="zeige"><?php foreach ($ac_stufen as $ac_stufe) { ?><option<?= $ac_stufe === $ac_zeige ? ' selected' : '' ?>><?= (int) $ac_stufe ?></option><?php } ?></select></label>
+<button data-role="none" class="sm-btn sm-b-lesen" type="submit"><?php echo cam_t('MEDIEN.K_ZEIGEN'); ?></button>
+<?php if ($ac_fa !== '' || $ac_fk > 0) { ?><a href="index.php?form=shots"><?php echo cam_t('MEDIEN.ALLES'); ?></a><?php } ?>
+</form>
 <?php
-/* Wie viele Kacheln? Bis 1.9.18 stand hier fest die 12, ohne Weg zu mehr -
-   und die Zeile darunter sagte "die zwoelf neuesten", ohne zu sagen, dass es
-   dabei bleibt. Grund fuer die kleine Zahl: die Galerie hat keine
-   Vorschaubilder, jede Kachel laedt ueber cam.php?bild= die VOLLE Datei
-   (auf der gemessenen Anlage rund 690 kB). Deshalb bleibt 12 die Vorgabe,
-   und mehr gibt es auf Wunsch. loading="lazy" laedt nur, was sichtbar ist. */
-$ac_stufen = array(12, 48, 200);
-$ac_zeige = 12;
-if (isset($_GET['zeige']) && in_array((int) $_GET['zeige'], $ac_stufen, true)) {
-    $ac_zeige = (int) $_GET['zeige'];
-}
-?>
-<?php
-/* Je Kamera ein eigener Abschnitt. Die Adressen tragen &kamera=, damit der
-   Archivendpunkt im richtigen Ordner sucht - bilder, bilder2, ... */
-foreach (cam_kameras() as $ac_kamgal):
-    $ac_kg = $ac_kamgal > 1 ? '&amp;kamera=' . $ac_kamgal : '';
-    $ac_bilder = $ac_dir !== '' ? (glob(cam_ordner($ac_kamgal, 'bilder') . '/*.jpg') ?: array()) : array();
+foreach ($ac_archiv as $ac_id => $ac_av):
+    if ($ac_fk > 0 && $ac_fk !== $ac_id) { continue; }
+    $ac_bilder = array_values(array_filter($ac_av[0], $ac_passt));
     rsort($ac_bilder);
-    $ac_clips = $ac_dir !== '' ? (glob(cam_ordner($ac_kamgal, 'clips') . '/*', GLOB_ONLYDIR) ?: array()) : array();
+    $ac_clips = array_values(array_filter($ac_av[1], $ac_passt));
     rsort($ac_clips);
+    $ac_film = cam_zeitraffer_video($ac_id);
 ?>
-<h2><?= ac_e(cam_kname($ac_kamgal)) ?></h2>
-<div class="sm-small" style="margin-bottom:8px;"><?php echo cam_t('TEXT.GESPEICHERT'); ?> <b><?= count($ac_bilder) ?></b> <?php echo cam_t('TEXT.BILDER'); ?> <b><?= count($ac_clips) ?></b> <?php echo cam_t('TEXT.BILDSERIEN'); ?></div>
+<h2><?= ac_e(cam_kname($ac_id)) ?></h2>
+<div class="sm-small" style="margin-bottom:8px;"><?php echo cam_t('TEXT.GESPEICHERT'); ?> <b><?= count($ac_av[0]) ?></b> <?php echo cam_t('TEXT.BILDER'); ?> <b><?= count($ac_av[1]) ?></b> <?php echo cam_t('TEXT.BILDSERIEN'); ?><?php
+if ($ac_fa !== '') { echo ' – ' . sprintf(cam_t('MEDIEN.DAVON'), ac_schild($ac_fa), count($ac_bilder), count($ac_clips)); } ?></div>
+<?php if (cam_hat_quelle($ac_id, array('host', 'snapurl', 'mjpeg_url', 'rtsp_url'))) { ?>
+<p><a class="sm-btn sm-b-lesen" href="<?= ac_medien('live', $ac_id) ?>" target="_blank" data-ac="live" data-titel="<?= ac_e(cam_kname($ac_id)) ?>" data-info="<?= ac_e(cam_t('MEDIEN.LIVE_INFO')) ?>" data-ende="<?= ac_e(cam_t('MEDIEN.LIVE_ENDE')) ?>"><?php echo cam_t('MEDIEN.K_LIVE'); ?></a></p>
+<?php } ?>
 <?php if ($ac_bilder) { ?>
 <div class="sm-gal">
-<?php foreach (array_slice($ac_bilder, 0, $ac_zeige) as $ac_f) {
-    $ac_n = basename($ac_f); ?>
+<?php foreach (array_slice($ac_bilder, 0, $ac_zeige) as $ac_n) {
+    $ac_w = preg_match('/_([a-z0-9]*)\.jpg\z/i', $ac_n, $ac_mm) === 1 ? strtolower($ac_mm[1]) : '';
+    $ac_u = ac_medien('bild', $ac_id, $ac_n); ?>
 <figure>
-    <a href="/plugins/<?= ac_e($ac_plugin) ?>/cam.php?bild=<?= rawurlencode($ac_n) ?><?= $ac_kg ?><?= $ac_bt ?>" target="_blank">
-    <img src="/plugins/<?= ac_e($ac_plugin) ?>/cam.php?bild=<?= rawurlencode($ac_n) ?><?= $ac_kg ?><?= $ac_bt ?>" alt="" loading="lazy"></a>
-    <figcaption><?= ac_e(substr($ac_n, 6, 2) . '.' . substr($ac_n, 4, 2) . '.' . substr($ac_n, 0, 4) . ' ' . substr($ac_n, 9, 2) . ':' . substr($ac_n, 11, 2) . ':' . substr($ac_n, 13, 2)) ?><br><?= ac_e($ac_n) ?></figcaption>
+    <a href="<?= $ac_u ?>" target="_blank" data-ac="bild" data-gruppe="b<?= (int) $ac_id ?>" data-titel="<?= ac_e(ac_zeitpunkt($ac_n)) ?>" data-anlass="<?= ac_e(cam_schaubild_anlass($ac_w)) ?>" data-anlass-farbe="<?= cam_schaubild_farbe($ac_w) ?>" data-info="<?= ac_e(round(@filesize(cam_ordner($ac_id, 'bilder') . '/' . $ac_n) / 1024) . ' kB') ?>">
+    <img src="<?= $ac_u ?>" alt="<?= ac_e(cam_schaubild_anlass($ac_w) . ', ' . ac_zeitpunkt($ac_n)) ?>" loading="lazy"></a>
+    <figcaption><?= ac_schild($ac_w) ?> <span class="ac-nw"><?= ac_e(ac_zeitpunkt($ac_n)) ?></span><br><?= ac_e($ac_n) ?></figcaption>
 </figure>
 <?php } ?>
 </div>
+<?php } elseif ($ac_fa !== '') { ?>
+<div class="sm-alert sm-info"><?php echo cam_t('MEDIEN.KEINE_PASST'); ?></div>
 <?php } else { ?>
 <div class="sm-alert sm-info"><?php echo cam_t('TEXT.NOCH_KEINE_AUFNAHMEN_VORHANDEN_IM_'); ?> <b><?php echo cam_t('TEXT.TEST'); ?></b> <?php echo cam_t('TEXT.LSST_SICH_SOFORT_EINE_AUSLSEN'); ?></div>
 <?php } ?>
 <?php if ($ac_clips) { ?>
-<table class="sm-tbl"><tr><th><?php echo cam_t('TEXT.SERIE'); ?></th><th><?php echo cam_t('TEXT.BILDER_2'); ?></th><th><?php echo cam_t('TEXT.ZEITPUNKT'); ?></th></tr>
-<?php foreach (array_slice($ac_clips, 0, 10) as $ac_c) { ?>
-<tr><td><a href="/plugins/<?= ac_e($ac_plugin) ?>/cam.php?serie=<?= rawurlencode(basename($ac_c)) ?>&amp;nr=1<?= $ac_kg ?><?= $ac_bt ?>" target="_blank"><?= ac_e(basename($ac_c)) ?></a></td><td><?= count(glob($ac_c . '/*.jpg') ?: array()) ?></td>
-<td><?= ac_e(date('d.m.Y H:i:s', filemtime($ac_c))) ?></td></tr>
-<?php } ?></table>
+<div class="ac-breit"><table class="sm-tbl"><tr><th><?php echo cam_t('TEXT.SERIE'); ?></th><th><?php echo cam_t('MEDIEN.ANLASS'); ?></th><th><?php echo cam_t('TEXT.BILDER_2'); ?></th><th><?php echo cam_t('TEXT.ZEITPUNKT'); ?></th></tr>
+<?php foreach (array_slice($ac_clips, 0, $ac_zeige) as $ac_n) {
+    $ac_w = preg_match('/_([a-z0-9]*)\z/i', $ac_n, $ac_mm) === 1 ? strtolower($ac_mm[1]) : '';
+    $ac_sb = glob(cam_ordner($ac_id, 'clips') . '/' . $ac_n . '/*.jpg') ?: array();
+    $ac_z = array_map(function ($f) { return (int) basename($f); }, $ac_sb);
+    $ac_t = count($ac_sb) > 1 ? (int) round(1000 * ((int) @filemtime(end($ac_sb)) - (int) @filemtime($ac_sb[0])) / (count($ac_sb) - 1)) : 0;
+    if ($ac_t <= 0) { $ac_t = (int) (1000 / max(1, (int) cam_kcfg($ac_id)['clip_fps'])); } ?>
+<tr><td><?php if ($ac_z) { ?><a href="<?= ac_medien('serie', $ac_id, $ac_n, $ac_z[0]) ?>" target="_blank" data-ac="serie" data-gruppe="s<?= (int) $ac_id ?>" data-nr="<?= ac_laeufe($ac_z) ?>" data-takt="<?= $ac_t ?>" data-titel="<?= ac_e(ac_zeitpunkt($ac_n)) ?>" data-anlass="<?= ac_e(cam_schaubild_anlass($ac_w)) ?>" data-anlass-farbe="<?= cam_schaubild_farbe($ac_w) ?>" data-info="<?= ac_e(round(array_sum(array_map('filesize', $ac_sb)) / 1024) . ' kB') ?>"><?= ac_e($ac_n) ?></a><?php } else { echo ac_e($ac_n); } ?></td>
+<td><?= ac_schild($ac_w) ?></td><td><?= count($ac_z) ?></td><td><?= ac_e(ac_zeitpunkt($ac_n)) ?></td></tr>
+<?php } ?></table></div>
+<?php } ?>
+<?php if ($ac_film !== '' && $ac_fa === '') { ?>
+<h3><?php echo cam_t('MEDIEN.ZEITRAFFER'); ?></h3>
+<video class="ac-film" controls preload="none" playsinline src="<?= ac_medien('video', $ac_id) ?>"></video>
+<div class="sm-small"><?= sprintf(cam_t('MEDIEN.FILM'), count(glob(cam_ordner($ac_id, 'timelapse') . '/*.jpg') ?: array()), ac_e(date('d.m.Y H:i', (int) @filemtime($ac_film))), (int) ceil(@filesize($ac_film) / 1048576)) ?> <a href="<?= ac_medien('video', $ac_id) ?>" target="_blank"><?php echo cam_t('MEDIEN.FILM_EINZELN'); ?></a></div>
 <?php } ?>
 <?php endforeach; ?>
-<div class="sm-small"><?= sprintf(cam_t('TEXT.ANGEZEIGT_WIRD_DAS_JEWEILS_NEUESTE'), (int) $ac_zeige) ?>
-<?php echo cam_t('TEXT.MEHR_ZEIGEN'); ?>
-<?php /* NICHT $ac_st als Schleifenvariable: das ist der Zustand aus
-         cam_state(), weiter unten im Reiter Test gelesen. */ ?>
-<?php foreach ($ac_stufen as $ac_stufe) {
-    if ($ac_stufe === $ac_zeige) { ?><b><?= (int) $ac_stufe ?></b>
-<?php } else { ?><a href="index.php?form=shots&amp;zeige=<?= (int) $ac_stufe ?>"><?= (int) $ac_stufe ?></a>
-<?php } } ?></div>
+<dialog id="ac-medien" aria-labelledby="ac-m-titel">
+<div class="ac-m-kopf"><span data-m="anlass" class="ac-schild"></span> <b data-m="titel" id="ac-m-titel"></b> <span data-m="info"></span>
+<button data-role="none" type="button" data-m="zu" aria-label="<?= ac_e(cam_t('MEDIEN.K_ZU')) ?>">×</button></div>
+<div class="ac-m-bild"><img data-m="bild" alt=""><p data-m="fehler" role="status" hidden data-bild="<?= ac_e(cam_t('MEDIEN.BILD_FEHLT')) ?>" data-live="<?= ac_e(cam_t('MEDIEN.LIVE_FEHLT')) ?>"></p></div>
+<div class="ac-m-leiste" data-m="serie" hidden>
+<button data-role="none" type="button" data-m="lauf" aria-pressed="false" data-an="<?= ac_e(cam_t('MEDIEN.K_START')) ?>" data-aus="<?= ac_e(cam_t('MEDIEN.K_PAUSE')) ?>"><?php echo cam_t('MEDIEN.K_START'); ?></button>
+<button data-role="none" type="button" data-m="zurueck" aria-label="<?= ac_e(cam_t('MEDIEN.K_BILD_ZURUECK')) ?>">‹</button>
+<input data-role="none" type="range" data-m="schieber" min="1" max="1" value="1" aria-label="<?= ac_e(cam_t('MEDIEN.SCHIEBER')) ?>">
+<button data-role="none" type="button" data-m="vor" aria-label="<?= ac_e(cam_t('MEDIEN.K_BILD_VOR')) ?>">›</button>
+<span data-m="stand"></span></div>
+<div class="ac-m-leiste"><button data-role="none" type="button" data-m="neuer">‹ <?php echo cam_t('MEDIEN.K_NEUER'); ?></button>
+<a data-m="original" href="index.php?form=shots" target="_blank"><?php echo cam_t('MEDIEN.K_ORIGINAL'); ?></a>
+<button data-role="none" type="button" data-m="aelter"><?php echo cam_t('MEDIEN.K_AELTER'); ?> ›</button></div>
+</dialog>
+<div class="sm-small"><?= sprintf(cam_t('TEXT.ANGEZEIGT_WIRD_DAS_JEWEILS_NEUESTE'), (int) $ac_zeige) ?></div>
 <div class="sm-warnung"><?php echo cam_t('TEXT.AUFRAEUMEN_WARNUNG'); ?></div>
 <div class="sm-legende">
+<span><i class="sm-punkt sm-b-lesen"></i> <?php echo cam_t('LEGENDE.LESEN'); ?></span>
 <span><i class="sm-punkt sm-b-aktion"></i> <?php echo cam_t('LEGENDE.AKTION'); ?></span>
 </div>
 <form action="index.php" method="post" style="margin-top:10px;">
@@ -2070,7 +2228,7 @@ foreach (cam_kameras() as $ac_kamgal):
 <h3 class="sm-h3"><?php echo cam_t('TEST.H_SELBSTTEST'); ?></h3>
 <div class="sm-small"><?php echo cam_t('TEST.SELBSTTEST_TEXT'); ?></div>
 <?php
-$ac_pr = cam_pruefungen();
+$ac_pr = cam_pruefungen($ac_tab === 'tab-test');
 list($ac_sbok, $ac_sbsatz) = schaubild_pruefzeile($ac_schau);
 $ac_pr[] = array($ac_sbok ? 1 : 0, cam_t('SCHAUBILD.PRUEFUNG'), ac_e($ac_sbsatz));
 /* Haken, Kreuze und Hinweise getrennt zaehlen.
@@ -2105,11 +2263,20 @@ foreach ($ac_pr as $ac_z) {
 </div>
 
 <h3 class="sm-h3"><?php echo cam_t('TEXT.ANSEHEN'); ?></h3>
+<?php
+$ac_mehrere = count(cam_kameras()) > 1;
+foreach (cam_kameras() as $ac_tk) {
+    $ac_tq = $ac_tk > 1 ? '&amp;kamera=' . $ac_tk : '';
+    if ($ac_mehrere) { ?>
+<div class="sm-small"><b><?= ac_e(cam_kname($ac_tk)) ?></b></div>
+<?php } ?>
 <div class="sm-knopfreihe">
-<?php /* Seit 1.9.32 (E-E17): ohne Aktionstoken in der Adresse, ueber die angemeldete Seite. */ ?>
-<a class="sm-btn sm-b-lesen" href="index.php?ansicht=test" target="_blank"><?php echo cam_t('TEXT.VERBINDUNG_PRFEN_2'); ?></a>
-<a class="sm-btn sm-b-lesen" href="/plugins/<?= ac_e($ac_plugin) ?>/cam_stream.php<?= $ac_bt1 ?>" target="_blank"><?php echo cam_t('TEXT.LIVEBILD_ANSEHEN'); ?></a>
-<a class="sm-btn sm-b-lesen" href="/plugins/<?= ac_e($ac_plugin) ?>/cam.php?letztes=1<?= $ac_bt ?>" target="_blank"><?php echo cam_t('TEXT.LETZTES_BILD_FFNEN'); ?></a>
+<a class="sm-btn sm-b-lesen" href="index.php?ansicht=test<?= $ac_tq ?>" target="_blank"><?php echo cam_t('TEXT.VERBINDUNG_PRFEN_2'); ?></a>
+<a class="sm-btn sm-b-lesen" href="index.php?medien=live<?= $ac_tq ?>" target="_blank"><?php echo cam_t('TEXT.LIVEBILD_ANSEHEN'); ?></a>
+<a class="sm-btn sm-b-lesen" href="index.php?medien=letztes<?= $ac_tq ?>" target="_blank"><?php echo cam_t('TEXT.LETZTES_BILD_FFNEN'); ?></a>
+</div>
+<?php } ?>
+<div class="sm-knopfreihe">
 <?php if (cam_endpunkt_ein($ac_cfg)) { ?>
 <a class="sm-btn sm-b-lesen" href="/plugins/<?= ac_e($ac_plugin) ?>/cam.php" target="_blank"><?php echo cam_t('TEXT.LOXONE_ZEILE_ABRUFEN'); ?></a>
 <a class="sm-btn sm-b-lesen" href="/plugins/<?= ac_e($ac_plugin) ?>/cam.php?json=1" target="_blank"><?php echo cam_t('TEXT.JSON_ANSICHT'); ?></a>
@@ -2120,9 +2287,17 @@ foreach ($ac_pr as $ac_z) {
 <?php } ?>
 
 <h3 class="sm-h3"><?php echo cam_t('TEXT.TECHNISCHE_AUSKUNFT'); ?></h3>
+<?php foreach (cam_kameras() as $ac_tk) {
+    $ac_tq = $ac_tk > 1 ? '&amp;kamera=' . $ac_tk : '';
+    if ($ac_mehrere) { ?>
+<div class="sm-small"><b><?= ac_e(cam_kname($ac_tk)) ?></b></div>
+<?php } ?>
 <div class="sm-knopfreihe">
-<a class="sm-btn sm-b-technik" href="index.php?ansicht=diag" target="_blank"><?php echo cam_t('TEXT.DIAGNOSE_ALLE_VARIANTEN'); ?></a>
-<a class="sm-btn sm-b-technik" href="index.php?ansicht=sys" target="_blank"><?php echo cam_t('TEXT.KAMERA_AUSKUNFT_2'); ?></a>
+<a class="sm-btn sm-b-technik" href="index.php?ansicht=diag<?= $ac_tq ?>" target="_blank"><?php echo cam_t('TEXT.DIAGNOSE_ALLE_VARIANTEN'); ?></a>
+<a class="sm-btn sm-b-technik" href="index.php?ansicht=sys<?= $ac_tq ?>" target="_blank"><?php echo cam_t('TEXT.KAMERA_AUSKUNFT_2'); ?></a>
+</div>
+<?php } ?>
+<div class="sm-knopfreihe">
 <form action="index.php" method="post">
     <input data-role="none" type="hidden" name="rtsppruefen" value="1">
     <input data-role="none" type="hidden" name="formtoken" value="<?= ac_e(cam_formtoken()) ?>">
@@ -2138,12 +2313,16 @@ foreach ($ac_pr as $ac_z) {
     <input data-role="none" type="hidden" name="shotnow" value="1">
     <input data-role="none" type="hidden" name="formtoken" value="<?= ac_e(cam_formtoken()) ?>">
     <input data-role="none" type="hidden" name="activetab" value="tab-test">
+    <?= ac_kamerawahl() ?>
+
     <button data-role="none" class="sm-btn sm-b-aktion" type="submit"><?php echo cam_t('TEXT.JETZT_EIN_BILD_AUFNEHMEN'); ?></button>
 </form>
 <form action="index.php" method="post">
     <input data-role="none" type="hidden" name="timelapsenow" value="1">
     <input data-role="none" type="hidden" name="formtoken" value="<?= ac_e(cam_formtoken()) ?>">
     <input data-role="none" type="hidden" name="activetab" value="tab-test">
+    <?= ac_kamerawahl() ?>
+
     <button data-role="none" class="sm-btn sm-b-aktion" type="submit"><?php echo cam_t('TEXT.ZEITRAFFERBILD_AUFNEHMEN'); ?></button>
 </form>
 <form action="index.php" method="post">
@@ -2162,14 +2341,22 @@ foreach ($ac_pr as $ac_z) {
 </div>
 
 <h2><?php echo cam_t('TEXT.ZUSTAND'); ?></h2>
-<table class="sm-tbl">
-<tr><th><?php echo cam_t('TEXT.WERT'); ?></th><th><?php echo cam_t('TEXT.INHALT'); ?></th></tr>
-<tr><td><?php echo cam_t('TEXT.KAMERA_KONFIGURIERT'); ?></td><td><?= !empty($ac_st['ok']) ? cam_t('ALLGEMEIN.JA') : '<b>' . cam_t('ALLGEMEIN.NEIN') . '</b>' ?></td></tr>
-<tr><td><?php echo cam_t('TEXT.LETZTES_BILD'); ?></td><td><?= $ac_st['letztes_bild'] !== '' ? ac_e($ac_st['letztes_bild']) . ' (' . cam_t('TEXT.L_ANLASS') . ': ' . ac_e($ac_st['letzter_anlass']) . ')' : '&ndash;' ?></td></tr>
-<tr><td><?php echo cam_t('TEXT.ALTER'); ?></td><td><?= (int) $ac_st['alter_min'] >= 0 ? (int) $ac_st['alter_min'] . ' ' . cam_t('TEXT.L_MINUTEN') : '&ndash;' ?></td></tr>
-<tr><td><?php echo cam_t('TEXT.GESPEICHERTE_AUFNAHMEN'); ?></td><td><?= (int) $ac_st['bilder'] ?> <?php echo cam_t('TEXT.BILDER'); ?> <?= (int) $ac_st['clips'] ?> <?php echo cam_t('TEXT.SERIEN'); ?> <?= (int) $ac_st['timelapse'] ?> <?php echo cam_t('TEXT.ZEITRAFFERBILDER'); ?></td></tr>
-<tr><td><?php echo cam_t('TEXT.ZULETZT_ERKANNT'); ?></td><td><?= !empty($ac_st['objekte']) ? ac_e(implode(', ', $ac_st['objekte'])) : '&ndash; ' . cam_t('TEXT.L_KEINE_ERKENNUNG') ?></td></tr>
-</table>
+<?php
+$ac_staende = array_map('cam_state', cam_kameras());
+$ac_zreihen = array(
+    array('TEXT.KAMERA_KONFIGURIERT', function ($s) { return !empty($s['ok']) ? cam_t('ALLGEMEIN.JA') : '<b>' . cam_t('ALLGEMEIN.NEIN') . '</b>'; }),
+    array('TEXT.LETZTES_BILD', function ($s) { return $s['letztes_bild'] !== '' ? ac_e($s['letztes_bild']) . ' (' . cam_t('TEXT.L_ANLASS') . ': ' . ac_e($s['letzter_anlass']) . ')' : '&ndash;'; }),
+    array('TEXT.ALTER', function ($s) { return (int) $s['alter_min'] >= 0 ? (int) $s['alter_min'] . ' ' . cam_t('TEXT.L_MINUTEN') : '&ndash;'; }),
+    array('TEXT.GESPEICHERTE_AUFNAHMEN', function ($s) { return (int) $s['bilder'] . ' ' . cam_t('TEXT.BILDER') . ' ' . (int) $s['clips'] . ' ' . cam_t('TEXT.SERIEN') . ' ' . (int) $s['timelapse'] . ' ' . cam_t('TEXT.ZEITRAFFERBILDER'); }),
+    array('TEXT.ZULETZT_ERKANNT', function ($s) { return !empty($s['objekte']) ? ac_e(implode(', ', $s['objekte'])) : '&ndash; ' . cam_t('TEXT.L_KEINE_ERKENNUNG'); }),
+);
+?>
+<div style="overflow-x:auto;"><table class="sm-tbl">
+<tr><th><?php echo cam_t('TEXT.WERT'); ?></th><?php foreach ($ac_staende as $ac_s) { ?><th><?= count($ac_staende) > 1 ? ac_e($ac_s['name']) : cam_t('TEXT.INHALT') ?></th><?php } ?></tr>
+<?php foreach ($ac_zreihen as $ac_zr) { ?>
+<tr><td><?php echo cam_t($ac_zr[0]); ?></td><?php foreach ($ac_staende as $ac_s) { ?><td><?= $ac_zr[1]($ac_s) ?></td><?php } ?></tr>
+<?php } ?>
+</table></div>
 </div>
 
 <!-- ================= Logdateien ================= -->
@@ -2239,6 +2426,7 @@ $ac_cerr_z = cam_datei_ende($ac_cerr, 80); ?>
 })();
 </script>
 <script src="beschriftung.js?v=<?= (int) @filemtime(__DIR__ . '/beschriftung.js') ?>" defer></script>
+<script src="medien.js?v=<?= (int) @filemtime(__DIR__ . '/medien.js') ?>" defer></script>
 <?php
 if ($ac_rahmen) {
     LBWeb::lbfooter();

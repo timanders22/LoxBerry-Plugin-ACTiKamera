@@ -25,6 +25,9 @@ BASE="${ARGV5:-$LBHOMEDIR}"
 # /data/plugins/<ordner>.archiv, postupgrade.sh /log/plugins/<ordner>, und die
 # Deinstallation loeschte /config/plugins/<ordner>.backup.json (in WSL
 # gemessen, Pruefung-ACTiKamera-1.9.22, Faelle W1-W5).
+case "$PFOLDER" in
+    ''|.|..|*/*) echo "<FAIL> Unzulaessiger Ordnername '$PFOLDER' - nichts getan."; exit 2 ;;
+esac
 ac_wurzel_suchen() {
     ac_v=$(cd "$(dirname "$(readlink -f "$0")")" 2>/dev/null && pwd)
     ac_i=0
@@ -37,7 +40,7 @@ ac_wurzel_suchen() {
     done
     return 1
 }
-if [ -z "$BASE" ] || [ ! -d "$BASE/config/plugins" ] || [ ! -d "$BASE/data/plugins" ]; then
+if [ -z "$BASE" ] || [ ! -d "$BASE/config/plugins" ] || [ ! -d "$BASE/data/plugins" ] || [ ! -f "$BASE/config/system/general.json" ]; then
     BASE=$(ac_wurzel_suchen) || BASE=""
 fi
 if [ -z "$BASE" ]; then
@@ -200,6 +203,12 @@ if [ $AC_VORHER = 0 ] && [ $AC_GESICHERT = 1 ]; then
     fi
 fi
 
+# An Ort und Stelle mit Nullen ueberschreiben: ">" gaebe die Bloecke vorher frei, und der alte Inhalt bliebe lesbar.
+ac_nullen() { # $1 Datei
+    [ -f "$1" ] && [ ! -L "$1" ] || return 0
+    dd if=/dev/zero of="$1" bs=64k count="$(wc -c < "$1")" iflag=count_bytes conv=notrunc,fsync >/dev/null 2>&1
+}
+
 # Aufgeraeumt wird erst, wenn wirklich etwas zurueckgeholt wurde - nach
 # INHALT. Bis 1.9.20 genuegte "[ -s cam.json ]" (Pruefung-ACTiKamera-1.9.21,
 # Fall e2); bis 1.9.21 genuegte irgendein Inhalt in cam.json - auch der
@@ -212,6 +221,7 @@ if [ -d "$SICHER" ] && ac_inhalt "$SICHER/cam.json" && ! cmp -s "$SICHER/cam.jso
 elif [ "$AC_KAPUTT" = "2" ]; then
     : # gemeldet oben; die unlesbare Sicherung ist die einzige Abschrift
 else
+    for AC_F in "$SICHER"/*.json; do ac_nullen "$AC_F"; done
     rm -rf "$SICHER" 2>/dev/null
 fi
 
@@ -243,7 +253,7 @@ ac_endpunkt_festschreiben() { # $1 Datei
        && mv -f "$1.neu" "$1" 2>/dev/null && chmod 600 "$1" 2>/dev/null; then
         echo "<INFO> Konfiguration ergaenzt: endpunkt_ein=1 in $(basename "$1") (bestehende Anlage - der HTTP-Lesezweig fuer Loxone bleibt erreichbar; abschalten im Reiter Einbindung)."
     else
-        [ -f "$1.neu" ] && { : > "$1.neu"; rm -f "$1.neu"; } 2>/dev/null
+        ac_nullen "$1.neu"; rm -f "$1.neu" 2>/dev/null
         echo "<WARNING> endpunkt_ein liess sich in $1 nicht festschreiben - das Plugin liest den Wert beim Lesen (1)."
     fi
 }

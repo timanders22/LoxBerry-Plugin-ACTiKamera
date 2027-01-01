@@ -73,6 +73,11 @@ esac
 # /data/plugins/<ordner>.archiv, postupgrade.sh /log/plugins/<ordner>, und die
 # Deinstallation loeschte /config/plugins/<ordner>.backup.json (in WSL
 # gemessen, Pruefung-ACTiKamera-1.9.22, Faelle W1-W5).
+# An Ort und Stelle mit Nullen ueberschreiben: ">" gaebe die Bloecke vorher frei, und der alte Inhalt bliebe lesbar.
+ac_nullen() { # $1 Datei
+    [ -f "$1" ] && [ ! -L "$1" ] || return 0
+    dd if=/dev/zero of="$1" bs=64k count="$(wc -c < "$1")" iflag=count_bytes conv=notrunc,fsync >/dev/null 2>&1
+}
 ac_wurzel_suchen() {
     ac_v=$(cd "$(dirname "$(readlink -f "$0")")" 2>/dev/null && pwd)
     ac_i=0
@@ -85,7 +90,7 @@ ac_wurzel_suchen() {
     done
     return 1
 }
-if [ -z "$BASE" ] || [ ! -d "$BASE/config/plugins" ] || [ ! -d "$BASE/data/plugins" ]; then
+if [ -z "$BASE" ] || [ ! -d "$BASE/config/plugins" ] || [ ! -d "$BASE/data/plugins" ] || [ ! -f "$BASE/config/system/general.json" ]; then
     BASE=$(ac_wurzel_suchen) || BASE=""
 fi
 if [ -z "$BASE" ]; then
@@ -142,10 +147,7 @@ done
 [ "$BB_ABOS" -gt 0 ] && echo "<WARNING> Befehlsbruecke: $BB_ABOS mosquitto_sub erst mit kill -9 beendet."
 if [ -d "$BBDIR" ]; then
     for f in "$BBDIR/mosquitto/mosquitto_sub" "$BBDIR/mosquitto/mosquitto_pub"; do
-        if [ -f "$f" ]; then
-            n=$(stat -c %s "$f" 2>/dev/null || echo 64)
-            head -c "$n" /dev/zero > "$f" 2>/dev/null
-        fi
+        ac_nullen "$f"
     done
     rm -rf "${BBDIR:?}"
 fi
@@ -170,7 +172,7 @@ fi
 
 BK="$BASE/config/plugins/$PFOLDER.backup.json"
 if [ -f "$BK" ]; then
-    : > "$BK"
+    ac_nullen "$BK"
     rm -f "$BK"
     if [ -e "$BK" ]; then
         echo "<WARNING> Die Zweitschrift $BK liess sich nicht entfernen."
@@ -195,16 +197,18 @@ fi
 ac_weg() { # $1 Datei oder Verzeichnis
     if [ -d "$1" ] && [ ! -L "$1" ]; then
         for AC_F in "$1"/* "$1"/.[!.]*; do
-            if [ -f "$AC_F" ] && [ ! -L "$AC_F" ]; then : > "$AC_F" 2>/dev/null; fi
+            ac_nullen "$AC_F"
         done
         case "$1" in
             */data/plugins/?*.upgrade_sicherung|*/data/plugins/?*.upgrade_sicherung.alt) rm -rf "$1" 2>/dev/null ;;
         esac
     else
-        if [ -f "$1" ] && [ ! -L "$1" ]; then : > "$1" 2>/dev/null; fi
+        ac_nullen "$1"
         rm -f "$1" 2>/dev/null
     fi
 }
+# cam.json selbst loescht LoxBerry nach diesem Skript mit dem Konfigordner.
+ac_nullen "$BASE/config/plugins/$PFOLDER/cam.json"
 AC_WEG=""
 AC_REST=""
 ac_pruef_weg() { # $1 Pfad: weg, dann nachzaehlen

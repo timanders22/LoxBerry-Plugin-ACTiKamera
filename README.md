@@ -1,6 +1,6 @@
 # LoxBerry-Plugin: ACTi Kamera
 
-Version 1.9.53 · LoxBerry ab 3.0 · PHP 7.4 und 8.x
+Version 1.9.54 · LoxBerry ab 3.0 · PHP 7.4 und 8.x
 
 Holt Bilder von einer **ACTi-Netzwerkkamera** (E-Serie und alle Modelle mit der
 klassischen CGI-Schnittstelle) und stellt sie Loxone bereit — **ohne dass
@@ -12,6 +12,54 @@ in jedem Backup und jeder Kopie, die man weitergibt. Mit diesem Plugin ruft Loxo
 nur noch `cam.php?foto=1&token=…` auf; die Zugangsdaten bleiben auf dem LoxBerry.
 
 Kompatibel mit LoxBerry 3.x und **LoxBerry 4** (reines PHP, PHP 7.4 und 8.x).
+
+## Neu in 1.9.54
+
+**Aufnahmen im Plugin ansehen**
+
+- **Betrachter im Reiter Aufnahmen:** Ein Klick öffnet die Aufnahme groß, mit Anlass, Zeit und Dateigröße. Vor und zurück geht es mit den Knöpfen, den Pfeiltasten oder durch Wischen.
+- **Bildserie wie ein Film:** Eine Serie läuft in der Geschwindigkeit, in der sie aufgenommen wurde, mit Pause, Einzelschritt und Schieber.
+- **Livebild kurz einblenden:** je Kamera; es endet nach zwei Minuten von selbst. Der Zeitraffer-Film lässt sich auf derselben Seite abspielen.
+- **Filter** nach Anlass und Kamera, dazu 12, 48 oder 200 Aufnahmen. Farbige Schilder zeigen den Anlass.
+- **Ohne Kennwort in der Adresse:** Die Oberfläche holt Bilder, Serien, Filme und Livebild über die LoxBerry-Anmeldung. Ein eingestelltes Stromkennwort steht dort in keiner Adresse mehr. Die Adressen für Loxone ändern sich nicht.
+- **Film in Teilstücken:** `cam.php?video=1` beantwortet Teilabrufe. Damit lässt sich spulen, und der Film läuft auch auf iPhone und iPad.
+
+**Schaubild**
+
+- **Sieben Tage nach Anlass:** Balken je Tag, aufgeteilt nach Klingel, Bewegung, Alarm, Tür, von Hand und anderem. Derselbe Anlass hat überall dieselbe Farbe; einige Farben der Zeitleiste sind deshalb neu, und die Karten der letzten Aufnahmen tragen keine eigene mehr.
+- **Ringe:** Archivgröße gegen die eingestellte Grenze, die vollste Reihe gegen die Höchstzahl und die Erreichbarkeit jeder Kamera in den letzten 48 Stunden.
+- Bilder erscheinen im Schaubild auch mit Stromkennwort. Das Nachladen alle zehn Sekunden liest das Archiv nicht mehr jedes Mal neu ein.
+
+**Reiter Test**
+
+- Aufnahme, Zeitrafferbild und Ansichten gelten für die gewählte Kamera; die Zustandstabelle zeigt alle. Bisher ging das nur für die erste.
+- Neue Prüfzeilen: Sprachausgabe, SignalBot, unbrauchbare Einstellungen, Zugriff auf die Aufnahmen und Zeitraffer je Kamera.
+- Der Test-Push sagt jetzt, wenn er Loxone gar nicht erreichen kann, weil weder MQTT noch der HTTP-Eingang eingeschaltet ist.
+
+**Berichtigt**
+
+- **Klingelbild zuerst:** Bei vollem Archiv räumte das Plugin auf, bevor es die Aufnahme an Loxone meldete. Jetzt kommen Bild und Push zuerst.
+- **Umgestellte Uhr:** Wurde die Uhr des LoxBerry zurückgestellt, prüfte das Plugin die Kamera nicht mehr, und Livebild, Bildserie, Mindestpause, Push und Testmeldung hingen fest, bis die alte Uhrzeit wieder erreicht war. Lagen mehr Aufnahmen in der Zukunft, als die Höchstzahl erlaubt, löschte das Aufräumen das neue Bild. Jetzt läuft alles weiter.
+- **Halbe Einstellungsdatei:** War `cam.json` nach einem Stromausfall nur halb geschrieben und keine Zweitschrift da, ersetzte das Öffnen der Oberfläche sie durch eine fast leere. Jetzt bleibt die beschädigte Datei als `cam.json.kaputt` liegen, und die Seite sagt es.
+- **Unbrauchbare Einstellungen:** Steht ein Wert in der Datei, mit dem das Plugin nicht arbeiten kann, nennt ihn ein Kasten auf der Seite. Bisher galt still die Vorgabe.
+- **Aufnahme aus dem Schaubild:** Auf manchen Anlagen meldete der Knopf „gestartet“, es entstand aber kein Bild.
+- **Zwei Serien in derselben Sekunde** überschrieben sich gegenseitig. Jede bekommt jetzt einen eigenen Ordner. Die neueste Serie jeder Kamera bleibt bei der Altersgrenze liegen, wie bisher schon das neueste Bild.
+- **Zeitraffer:** Antwortet die Kamera zur eingestellten Zeit nicht, versucht es das Plugin alle zehn Minuten erneut, höchstens sechsmal. Bisher fehlte der Tag.
+- **Geänderte Kameraangaben:** Den gemerkten Anmeldeweg verwirft das Plugin, sobald Adresse, Benutzer, Anmeldeart, Auflösung oder Abrufbefehl der Kamera geändert werden.
+- **Kennwörter:** Meldungen und Diagnose zeigen sie auch dann nicht, wenn die Kamera sie in ihrer Fehlerantwort zurückschickt oder wenn sie in einer vollständigen Adresse stehen. Texte von SignalBot erscheinen als Text und nicht als Seiteninhalt.
+- **Ausfallprüfung:** Dauert eine Prüfung länger als eine Minute, läuft keine zweite daneben. Fehlversuche zählten sonst doppelt.
+- **Kamera mit vollständiger Bildadresse:** Ist nur sie eingetragen und keine Kamera-Adresse, lassen sich Bild und Serie jetzt auch aus dem Schaubild und über MQTT auslösen.
+- **Weitere Kamera eintragen:** Ist ein Platz zwischen zwei Kameras frei, bietet die Seite diesen an. Bisher bot sie bei Kamera 1 und 4 eine fünfte an, deren Angaben verloren gingen.
+- **Kamera ausgetragen:** Ihre Aufnahmen bleiben liegen wie bisher; der Reiter Aufnahmen nennt sie jetzt.
+- **Zu langer Anlass:** Bei mehr als 200 Zeichen nimmt `cam.php` nichts auf und antwortet mit HTTP 400 und `ACTI;OK=0;ERR=ANLASS`. Bisher scheiterte erst das Speichern des Bildes.
+- **Adressen zum Abschreiben** tragen den Anschluss, auf dem der LoxBerry ohne Verschlüsselung antwortet, auch wenn die Oberfläche über https geöffnet ist.
+- **Sprachansage:** Abgewiesene Eingaben stehen nur noch direkt nach dem Speichern im Formular, nicht mehr Tage später.
+- **Erkennungsdienst:** Antwortet CodeProject.AI oder DeepStack mit einem Fehler, steht der Grund im Protokoll.
+- **Archivgrenzen:** Der Satz im Reiter Aufnahmen nennt die Höchstzahl je Kamera und Art (Bildserien über alle Kameras zusammen) und die Größe der Zeitraffer-Filme.
+- **Deinstallation:** Dateien mit Zugangsdaten werden überschrieben, bevor sie gelöscht werden. Die Installationsskripte arbeiten nur noch in einem echten LoxBerry-Ordner.
+- **Dunkles Thema:** Felder, Tabellenköpfe und Hinweiskästen sind unter dem LoxBerry-Thema „glass“ lesbar.
+- **Texte:** falscher Feldname der erkannten Objekte in den englischen Einstellungen, falsche Schrittnummer und deutsche Reste in der englischen Oberfläche berichtigt; die Hilfe nennt alle Reiter und Adressen.
+- **Gemeinsame Module:** Sprachausgabe 1.5.4, Sicherung 1.3.1 und Befehlsbrücke 1.0.8. Ist ein einzelner Eintrag der Sprachausgabe ungültig, bleiben die übrigen samt Sprechtoken erhalten. Beanstandungen beim Lesen der Einstellungen zeigen ein Kennwort innerhalb einer Adresse nur noch als `***`. Die Befehlsbrücke nimmt nach einer zurückgestellten Uhr weiter Befehle über MQTT an und wird auch dann neu gestartet, wenn sie hängt.
 
 ## Neu in 1.9.53
 
@@ -419,8 +467,9 @@ der dreifache Prüftakt. `OK` heißt weiter „Adresse eingetragen“.
   `timelapse` (Dateiname = Datum); ist `ffmpeg` vorhanden, wird daraus
   `zeitraffer.mp4` neu erzeugt (seit 1.9.32 im Archiv, `cam.php?video=1`)
 - **Archiv-Bereinigung** täglich um 03:35 Uhr, nach **Alter, Anzahl und Größe**
-  (jeweils 0 = unbegrenzt) über Bilder, Bildserien und Zeitraffer — die
-  jeweils neueste Aufnahme bleibt immer erhalten
+  (jeweils 0 = unbegrenzt) über Bilder, Bildserien und Zeitraffer. Bei Alter
+  und Anzahl bleibt je Kamera und Art das Neueste liegen, bei der Größe nur
+  die neueste Aufnahme überhaupt
 - **KI-Objekterkennung** (optional) über CodeProject.AI oder DeepStack:
   erkannte Objekte erscheinen im JSON, in den Webhooks, per MQTT und als
   `ERKANNT=` in der Loxone-Ausgabe; `PERSON=1` ist der fertige Schalter
@@ -430,7 +479,11 @@ der dreifache Prüftakt. `OK` heißt weiter „Adresse eingetragen“.
 - **Befehle aus Loxone** über die Befehlsbrücke (MQTT) und weiter über HTTP mit Aktionstoken
 - **Fertige Importdateien für Loxone Config** — Befehle über das Gateway (VQ_actikamera.xml),
   für bestehende Anlagen der HTTP-Eingang und die HTTP-Ausgänge samt Aktionstoken
-- Reiter: Einstellungen, MQTT, Einbindung in Loxone (Schritt für Schritt, mit zwei
+- **Aufnahmen ansehen** in der Oberfläche: Bilder und Serien groß, Zeitraffer-Film,
+  kurzes Livebild, Filter nach Anlass und Kamera
+- **Schaubild**: der heutige Tag, sieben Tage nach Anlass, Ringe für Archiv und
+  Erreichbarkeit
+- Reiter: Einstellungen, Schaubild, MQTT, Einbindung in Loxone (Schritt für Schritt, mit zwei
   Baustein-Seiten aus dem Musterprojekt), Aufnahmen, Test, Logdateien
 
 ## Einbindung in Loxone
@@ -606,6 +659,9 @@ antwortete mit HTTP 403, `?letztes=1` mit HTTP 200 und dem aktuellen Bild.
 ² Eigenes, kurzes Token je Kamera — es darf **nur** aufnehmen, nicht aufräumen
 und nicht die Diagnose lesen.
 
+Ein Anlass darf höchstens 200 Zeichen lang sein, sonst antwortet `cam.php` mit HTTP 400 und
+`ACTI;OK=0;ERR=ANLASS`.
+
 ³ Seit 1.9.32 nur mit dem Haken `endpunkt_ein` (Reiter Einbindung, „Bestehende Anlagen“; nach einem Update
 an, nach einer Neuinstallation aus). Sonst `403` mit `ACTI;OK=0;ERR=ENDPUNKT_AUS`.
 
@@ -618,13 +674,10 @@ an, nach einer Neuinstallation aus). Sonst `403` mit `ACTI;OK=0;ERR=ENDPUNKT_AUS
 - Das Passwort wird in der Oberfläche nie angezeigt und im Protokoll
   maskiert — seit 1.9.17 die Kennwörter **aller** Kameras sowie Aktions-
   und Stromtoken, vorher nur das der ersten Kamera
-- Der RTSP-Weg (Bildquelle *Nur RTSP*) ist die eine Ausnahme: ffmpeg kennt
-  für RTSP keine getrennte Anmeldung, das Kennwort steht deshalb in der
-  Kommandozeile und ist unter `/proc` für jeden lokalen Benutzer lesbar.
-  Die Oberfläche sagt das am Auswahlfeld; *Nur Kamerastrom* kommt ohne aus.
-  Der Knopf *RTSP-Weg prüfen* im Reiter Test übergibt die Adresse dagegen
-  über eine Datei (`chmod 600`, danach gelöscht); dort steht das Kennwort
-  nicht in der Kommandozeile. Meldet die Prüfzeile „Picture size 0x0“ oder
+- Auch auf dem RTSP-Weg steht das Kennwort nicht auf der Kommandozeile:
+  ffmpeg bekommt die Adresse über eine ffconcat-Datei (`chmod 600`, danach
+  gelöscht), im Livebild ebenso wie beim Knopf *RTSP-Weg prüfen* im Reiter
+  Test. Meldet die Prüfzeile „Picture size 0x0“ oder
   „Invalid data“, antwortet die Kamera, aber ihr RTSP-Strom ist für ffmpeg
   nicht lesbar – Kodierung in der Kamera prüfen (z. B. H.264 statt MJPEG).
 - `?diag=1` nennt Länge sowie erstes und letztes Zeichen des Passworts und ist
